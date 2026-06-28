@@ -46,6 +46,11 @@ const BG_COLOR = 0x080c11;
 const CONNECTOR_COLOR = 0x524518;
 const CONNECTOR_WORLD_WIDTH = 6;
 const JEWEL_CIRCLE_COLOR = 0xad2b2b;
+// Tint applied to a node's lit/allocated sprites when a jewel socket is selected, to take the
+// in-radius "lit up" look down ~25%. Pixi multiplies the texture by tint, so a flat grey at
+// 75% (0xbf ≈ 191/255) dims every channel by a quarter; 0xffffff (white) is the no-change tint.
+const ACTIVE_DIM_TINT = 0xbfbfbf;
+const NO_TINT = 0xffffff;
 const STARTER_GROUPS = [427, 320, 226, 227, 323, 422, 329];
 
 // hsl(h,1,0.5) → 0xRRGGBB, matching the old `hsl(${hue},100%,50%)` highlight colour.
@@ -463,6 +468,15 @@ export class PixiTree {
         nv.frame.texture = tex;
       }
     }
+    // Knock the lit (allocated) sprites back ~25% so the in-radius highlight isn't blinding;
+    // inactive nodes keep their natural colour.
+    const tint = active ? ACTIVE_DIM_TINT : NO_TINT;
+    if (nv.icon) {
+      nv.icon.tint = tint;
+    }
+    if (nv.frame) {
+      nv.frame.tint = tint;
+    }
     nv.active = active;
   }
 
@@ -512,6 +526,9 @@ export class PixiTree {
         if (tex) {
           ev.sprite.texture = tex;
         }
+        // These glow backdrops use additive blending, so they're the brightest part of the lit
+        // look — dim them the same ~25% as the icons/frames when they switch on.
+        ev.sprite.tint = active ? ACTIVE_DIM_TINT : NO_TINT;
         ev.active = active;
       }
     }
