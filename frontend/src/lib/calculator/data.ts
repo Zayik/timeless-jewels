@@ -658,6 +658,12 @@ export async function initializeCrystallinePoe2(basePath = ''): Promise<void> {
 
     const poss: Record<string, number> = {};
     for (const notable of getPoe2Notables(j.id)) {
+      // Skip DESECRATED variants (wiki "*HistoricOverride*" ids, e.g. "Ancient Reserve"): these
+      // are gained via the desecration mechanic, not the seed-deterministic jewel transform the
+      // community DB records, so they must not appear as searchable stats.
+      if (/override/i.test(notable.id)) {
+        continue;
+      }
       const id = nextStatId++;
       // Show the actual attribute lines (what the notable grants) plus the notable
       // name — users search by the stat, not the notable's name. translateStat() uses
