@@ -9,11 +9,13 @@ export interface Vocab {
   name: string;
 }
 
-/** A line returned by the Rust `ocr_region` command (centre in physical px). */
+/** A line returned by the Rust `ocr_region` / `ocr_frame` commands (all coords in physical px). */
 export interface OcrLine {
   text: string;
   cx: number;
   cy: number;
+  /** Left edge of the line's bounding box — used by the tooltip gate to group left-aligned lines. */
+  x0: number;
 }
 
 export interface Match {

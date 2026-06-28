@@ -263,6 +263,28 @@ body {
   opacity: 1;
 }
 
+/* Tooltip-blocked cue: a small prompt that follows the cursor while a node tooltip is blocking
+   detection (the cursor is resting on that node). Never clickable; positioned in JS. */
+#cursorCue {
+  position: fixed;
+  padding: 4px 9px;
+  background: rgba(18, 18, 22, 0.95);
+  border: 1px solid rgba(255, 138, 91, 0.7);
+  border-radius: 6px;
+  color: var(--warn);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.5);
+  z-index: 25;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+#cursorCue.show {
+  opacity: 1;
+}
+
 /* Highlight layer: full screen, never intercepts the mouse. */
 #layer {
   position: fixed;

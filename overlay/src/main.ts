@@ -106,6 +106,7 @@ app.innerHTML = `
   </div>
   <svg id="layer"></svg>
   <div id="toast"></div>
+  <div id="cursorCue"></div>
 `;
 const modeEl = document.getElementById('mode')!;
 const detectEl = document.getElementById('detect')!;
@@ -115,6 +116,8 @@ const statusEl = document.getElementById('status')!;
 const progressEl = document.getElementById('progress')!;
 const syncEl = document.getElementById('sync')!;
 const toastEl = document.getElementById('toast')!;
+const cursorCueEl = document.getElementById('cursorCue')!;
+cursorCueEl.textContent = '✋ Move off this node to hide its tooltip';
 const panelEl = document.getElementById('panel')!;
 const layer = document.getElementById('layer') as unknown as SVGSVGElement;
 
@@ -210,8 +213,23 @@ menuEl.addEventListener('click', (e) => {
   }
 });
 
-// Poll the OS cursor and flip click-through so the panel is interactive only when needed.
-// Runs always (idle too), independent of the recording hover loop. Cheap; ~60ms cadence.
+// While a node tooltip is blocking detection we show a small prompt that FOLLOWS the cursor (it's
+// resting on the node whose tooltip is up), in addition to the panel message — so the user sees the
+// "move off" instruction where they're already looking. Set by calibrate's tooltip gate; the cursor
+// poll below positions/shows it. See tooltipPresent / calibrate.
+let tooltipBlocked = false;
+function showCursorCue(cssX: number, cssY: number): void {
+  cursorCueEl.style.left = `${cssX + 16}px`;
+  cursorCueEl.style.top = `${cssY + 18}px`;
+  cursorCueEl.classList.add('show');
+}
+function hideCursorCue(): void {
+  cursorCueEl.classList.remove('show');
+}
+
+// Poll the OS cursor and flip click-through so the panel is interactive only when needed; also
+// position the tooltip-blocked cursor cue. Runs always (idle too), independent of the recording
+// hover loop. Cheap; ~60ms cadence.
 async function clickThroughTick(): Promise<void> {
   try {
     const dpr = window.devicePixelRatio || 1;
@@ -227,12 +245,34 @@ async function clickThroughTick(): Promise<void> {
       clickThrough = wantClickThrough;
       await invoke('set_click_through', { enabled: wantClickThrough });
     }
+    if (tooltipBlocked) showCursorCue(x, y);
+    else hideCursorCue();
   } catch {
     /* cursor unavailable this tick — leave the current state */
   }
 }
 restorePanelPos();
 setInterval(() => void clickThroughTick(), 60);
+
+// Show the overlay only while Path of Exile is the focused window, so it never sits over the
+// desktop or another app. We toggle the overlay CONTENT's display (not the OS window) so this
+// composes cleanly with the manual "Hide to tray" (which hides the window) and with the capture
+// path's visibility toggle (withOverlayHidden, which uses `visibility`, an independent property).
+let gameForeground = true;
+async function foregroundTick(): Promise<void> {
+  try {
+    const f = (await invoke('is_game_foreground')) as boolean;
+    if (f !== gameForeground) {
+      if (!f && dragging) return; // never hide the panel out from under an in-progress drag
+      gameForeground = f;
+      app.style.display = f ? '' : 'none';
+    }
+  } catch {
+    /* foreground unavailable this tick — leave the overlay as-is */
+  }
+}
+void foregroundTick(); // apply immediately so we don't flash over the desktop at startup
+setInterval(() => void foregroundTick(), 350);
 
 // Transient centre-screen notice (e.g. "Already captured by you.") that fades out after a few
 // seconds. Independent of the panel's status lines so it can't be missed mid-game.
@@ -665,6 +705,67 @@ function linesOutsidePanel(lines: OcrLine[], dpr: number): OcrLine[] {
   });
 }
 
+// --- tooltip gate -------------------------------------------------------------------------
+// A hovered passive's in-game tooltip is a block of text PoE2 anchors at the screen's top-left.
+// It sits over the ring interior and floods the edge map with text/border edges, which derails
+// the socket-edge identification — so a calibrate run with a tooltip up locks the WRONG socket.
+// Before detecting we OCR the frame and, if a tooltip block is present, ask the user to move off
+// the node and retry (mirrors the jewel-hover "move off" flow). OCR is the reliable signal here:
+// the tooltip's signature IS text, and a pixel test can't separate it from node-dense tree art.
+
+// Two left-aligned lines (e.g. a stat line + "Requirements not met") already mark a tooltip; the
+// name sits in an indented header and isn't required. Kept at 2 so even a small passive's tooltip
+// is caught, while the strict geometry below guards against false positives.
+const TOOLTIP_MIN_LINES = 2;
+const TOOLTIP_X_TOL = 60; // CSS px: lines sharing a left margin within this are "left-aligned"
+const TOOLTIP_GAP_MIN = 12; // CSS px: min vertical gap between stacked lines (reject same-line splits)
+const TOOLTIP_GAP_MAX = 90; // CSS px: max gap (PoE2 tooltip line pitch ~52px at 1440p, more at 4K)
+
+// True if the captured frame shows a node tooltip. Drops our own panel text (linesOutsidePanel)
+// and the always-present tree UI — the top-centre "Passive Skills" title and the top-right
+// stats/search column — then looks for a left-aligned vertical stack of >= TOOLTIP_MIN_LINES lines
+// in the top-left, which on the tree screen only a node tooltip produces. Fails open (returns
+// false) if OCR is unavailable, so a missing language pack never blocks capturing.
+async function tooltipPresent(): Promise<boolean> {
+  let lines: OcrLine[];
+  try {
+    lines = (await invoke('ocr_frame')) as OcrLine[];
+  } catch {
+    return false;
+  }
+  const dpr = window.devicePixelRatio || 1;
+  const W = window.innerWidth;
+  const H = window.innerHeight;
+  const cand = linesOutsidePanel(lines, dpr)
+    .map((l) => ({ x0: l.x0 / dpr, cx: l.cx / dpr, y: l.cy / dpr }))
+    .filter((p) => {
+      if (p.y > H * 0.6) return false; // a node tooltip anchors top-left, never the lower screen
+      const inTitle = p.y < H * 0.08 && p.cx > W * 0.4 && p.cx < W * 0.6; // "Passive Skills"
+      const inStats = p.cx > W * 0.62 && p.y < H * 0.34; // skill points / weapon sets / search
+      return !inTitle && !inStats;
+    })
+    .sort((a, b) => a.y - b.y);
+  // Look for a left-aligned vertical stack. From each line, FOLLOW the chain downward to the next
+  // line that shares its left margin and is one plausible line-pitch below — skipping interleaved
+  // noise (stray OCR fragments, a node label at the same y) rather than letting it break the run,
+  // which an adjacent-only scan does. A stack of >= TOOLTIP_MIN_LINES is a tooltip.
+  for (let i = 0; i < cand.length; i++) {
+    const left = cand[i].x0;
+    let count = 1;
+    let prevY = cand[i].y;
+    for (let j = i + 1; j < cand.length; j++) {
+      const dy = cand[j].y - prevY;
+      if (dy < TOOLTIP_GAP_MIN) continue; // same line as prev (noise at equal y) — skip
+      if (dy > TOOLTIP_GAP_MAX) break; // gap too large — the stack has ended
+      if (Math.abs(cand[j].x0 - left) > TOOLTIP_X_TOL) continue; // not left-aligned — skip
+      count++;
+      prevY = cand[j].y;
+      if (count >= TOOLTIP_MIN_LINES) return true;
+    }
+  }
+  return false;
+}
+
 // --- hover auto-record ---
 // Resting the cursor on a notable (so its in-game tooltip is up) for DWELL_MS auto-OCRs and
 // records it — no keypress.
@@ -833,6 +934,22 @@ function resetTargetToFirstUnrecorded() {
 // bad calibrate (tooltip over the jewel, too zoomed) never wipes a working overlay.
 async function calibrate(): Promise<void> {
   if (!active && !arming) return;
+  // Gate on tooltips FIRST (before the "Detecting…" message): a node tooltip over the tree derails
+  // socket detection (it would lock the wrong socket). When one is up we keep a STABLE warning + a
+  // cursor-following cue and retry, never flipping the panel back to "Detecting…" — so the message
+  // doesn't flash between the two states across the re-detect loop.
+  if (await tooltipPresent()) {
+    tooltipBlocked = true;
+    setText(detectEl, 'A tooltip is covering the tree — move the cursor off the node so I can detect the socket.', 'warn');
+    setText(
+      statusEl,
+      arming ? 'Re-detecting automatically once the tooltip clears…' : 'Then press Ctrl+Shift+R to recalibrate.',
+      'muted'
+    );
+    if (arming) scheduleRedetect();
+    return; // keep any existing lockedPose
+  }
+  tooltipBlocked = false;
   setText(detectEl, 'Detecting the jewel socket…', 'muted');
   let det: Detection | null = null;
   try {
@@ -1047,6 +1164,8 @@ function cancelArming(message: string): void {
   if (armTimer) window.clearInterval(armTimer);
   armTimer = undefined;
   clearRedetect();
+  tooltipBlocked = false;
+  hideCursorCue();
   clearLayer(); // remove the copy cue
   updateModeLabel();
   setText(detectEl, IDLE_PROMPT, 'muted');
@@ -1087,6 +1206,8 @@ function stopRecording(message: string, kind: 'ok' | 'muted' = 'muted'): void {
   active = false;
   if (hoverTimer) window.clearTimeout(hoverTimer);
   if (cycleTimer) window.clearTimeout(cycleTimer);
+  tooltipBlocked = false;
+  hideCursorCue();
   lockedPose = null;
   clearLayer();
   updateModeLabel();

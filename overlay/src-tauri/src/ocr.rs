@@ -10,13 +10,16 @@ use windows::{
     Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED},
 };
 
-/// One recognised text line and its bounding-box centre, in pixels relative to the
-/// buffer passed to `recognize` (the caller adds the crop origin to get frame coords).
+/// One recognised text line and its bounding box, in pixels relative to the buffer passed to
+/// `recognize` (the caller adds the crop origin to get frame coords). `x0` is the line's LEFT
+/// edge — the tooltip gate groups lines by a shared left margin (left-alignment is what marks a
+/// stacked tooltip text block apart from scattered tree UI), which the centre alone can't express.
 #[derive(serde::Serialize, Clone)]
 pub struct OcrLine {
     pub text: String,
     pub cx: f64,
     pub cy: f64,
+    pub x0: f64,
 }
 
 /// Recognise text in a BGRA8 image buffer (`w * h * 4` bytes, row-major, no padding).
@@ -87,6 +90,7 @@ pub fn recognize(bgra: &[u8], w: u32, h: u32) -> Result<Vec<OcrLine>, String> {
             text,
             cx: ((min_x + max_x) / 2.0) as f64,
             cy: ((min_y + max_y) / 2.0) as f64,
+            x0: min_x as f64,
         });
     }
     Ok(out)

@@ -720,6 +720,34 @@ mod tests {
         assert!(!lines.is_empty(), "expected some recognised text");
     }
 
+    // Throwaway: OCR the real "tooltip over the tree" failure frame and print each line's left
+    // edge (x0) + centre, so the JS tooltip-gate geometry (left-aligned, tightly-stacked lines)
+    // can be validated against actual OCR output.
+    //   cargo test ocr_failure_frame_geometry -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn ocr_failure_frame_geometry() {
+        let img = match image::open("../../Screenshots/Screenshot-capture-failure.png") {
+            Ok(i) => i.to_rgba8(),
+            Err(_) => {
+                eprintln!("no Screenshots/Screenshot-capture-failure.png — skipping");
+                return;
+            }
+        };
+        let (w, h) = (img.width(), img.height());
+        eprintln!("frame {w}x{h}");
+        let mut bgra = img.into_raw();
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        let mut lines = ocr::recognize(&bgra, w, h).expect("OCR should run");
+        lines.sort_by(|a, b| a.cy.partial_cmp(&b.cy).unwrap());
+        for l in &lines {
+            eprintln!("  x0={:.0} cx={:.0} cy={:.0}  {}", l.x0, l.cx, l.cy, l.text);
+        }
+        assert!(!lines.is_empty());
+    }
+
     #[test]
     fn dt_single_edge_pixel() {
         // One edge pixel at the centre of a 5x5 grid; 3-4 chamfer /3 should give
@@ -849,6 +877,30 @@ mod tests {
     }
 }
 
+/// True when the foreground (focused) window belongs to Path of Exile. The overlay polls this and
+/// only draws while the game is focused, so it never sits on top of the desktop or other apps.
+/// Matched on the window TITLE ("Path of Exile" / "Path of Exile 2"), which is stable across the
+/// standalone and Steam clients. The overlay's own window ("PoE2 Jewel Overlay") never matches, and
+/// it can't be the foreground window anyway (it's no-activate + non-focusable), so it never hides
+/// itself. SAFE: the Win32 calls take a window handle we don't own and only read it.
+#[tauri::command]
+fn is_game_foreground() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        if n <= 0 {
+            return false;
+        }
+        let title = String::from_utf16_lossy(&buf[..n as usize]);
+        title.to_ascii_lowercase().contains("path of exile")
+    }
+}
+
 /// Global cursor position in physical px (matches the capture/ring coordinate space).
 #[tauri::command]
 fn get_cursor(app: tauri::AppHandle) -> Result<CursorPos, String> {
@@ -908,8 +960,25 @@ fn clipboard_seq() -> u32 {
 /// false vocabulary matches.
 #[tauri::command]
 fn ocr_region(cx: f64, cy: f64, w: f64, h: f64) -> Result<Vec<OcrLine>, String> {
+    let lines = ocr_whole_frame()?;
+    // Keep lines whose centre lands in the cursor box (coords are already full-frame px).
+    let (x0, y0) = (cx - w / 2.0, cy - h / 2.0);
+    let (x1, y1) = (cx + w / 2.0, cy + h / 2.0);
+    Ok(lines
+        .into_iter()
+        .filter(|l| l.cx >= x0 && l.cx <= x1 && l.cy >= y0 && l.cy <= y1)
+        .collect())
+}
+
+/// Capture the primary monitor and OCR the WHOLE frame, returning every recognised line in
+/// full-frame physical px. Shared by `ocr_region` (which then filters to a cursor box) and
+/// `ocr_frame` (which returns the lot for the tooltip gate). Windows OCR wants BGRA8; xcap gives
+/// RGBA8, so R/B are swapped across the whole frame first. We always OCR the full frame (never a
+/// crop) — Windows.Media.Ocr rescales by the image's overall dimensions, and a cropped/masked
+/// buffer lands tooltip text on a bad internal scale and returns noise, so callers filter the
+/// returned line coordinates instead of cropping the input.
+fn ocr_whole_frame() -> Result<Vec<OcrLine>, String> {
     let (frame, fw, fh) = capture_primary()?;
-    // Windows OCR wants BGRA8; xcap gives RGBA8, so swap R/B across the whole frame.
     let n = (fw as usize) * (fh as usize);
     let mut bgra = vec![0u8; n * 4];
     for i in 0..n {
@@ -918,14 +987,16 @@ fn ocr_region(cx: f64, cy: f64, w: f64, h: f64) -> Result<Vec<OcrLine>, String> 
         bgra[i * 4 + 2] = frame[i * 4];
         bgra[i * 4 + 3] = frame[i * 4 + 3];
     }
-    let lines = ocr::recognize(&bgra, fw, fh)?;
-    // Keep lines whose centre lands in the cursor box (coords are already full-frame px).
-    let (x0, y0) = (cx - w / 2.0, cy - h / 2.0);
-    let (x1, y1) = (cx + w / 2.0, cy + h / 2.0);
-    Ok(lines
-        .into_iter()
-        .filter(|l| l.cx >= x0 && l.cx <= x1 && l.cy >= y0 && l.cy <= y1)
-        .collect())
+    ocr::recognize(&bgra, fw, fh)
+}
+
+/// OCR the whole primary monitor and return every recognised line (full-frame physical px). The
+/// tooltip gate (JS) calls this before a calibrate: a hovered passive's in-game tooltip floods the
+/// edge map and derails socket identification, so if the lines reveal a stacked tooltip block the
+/// caller asks the user to move off the node and retries, rather than locking the wrong socket.
+#[tauri::command]
+fn ocr_frame() -> Result<Vec<OcrLine>, String> {
+    ocr_whole_frame()
 }
 
 /// POST a batch of recorded observations (serialised by the frontend) to the Worker write
@@ -1179,6 +1250,8 @@ fn main() {
             read_jewel,
             clipboard_seq,
             ocr_region,
+            ocr_frame,
+            is_game_foreground,
             export_records,
             submit_observations,
             fetch_consensus,

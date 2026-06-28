@@ -44,6 +44,9 @@ features = [
   # SendInput — type each result-notable name into the in-game tree search during an auto-sweep
   # (the keystrokes go to the focused PoE2 window; the overlay never takes focus).
   "Win32_UI_Input_KeyboardAndMouse",
+  # GetForegroundWindow / GetWindowText — the overlay only draws while Path of Exile is the
+  # focused window, so it never clutters the desktop or other apps.
+  "Win32_UI_WindowsAndMessaging",
 ]
 
 [dev-dependencies]
