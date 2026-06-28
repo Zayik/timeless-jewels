@@ -1463,7 +1463,7 @@ async function autoSweep(): Promise<void> {
       // so stop early instead of typing out the dead tail of names.
       if (sweptSkills.size >= projected.length) break;
       const v = vocabList[k];
-      setText(statusEl, `Sweeping ${k + 1}/${vocabList.length}: "${v.name}" — ${sweptSkills.size} found`, 'muted');
+      setText(statusEl, `Sweeping ${k + 1}/${vocabList.length}: "${v.name}"`, 'muted');
       try {
         await invoke('type_search', { text: v.name });
       } catch (e) {
@@ -1496,6 +1496,7 @@ async function autoSweep(): Promise<void> {
           commitSweepResult(projected[i].notable, v);
         }
       }
+      updateProgress(); // climb the existing "X/Y done" counter live as nodes are found
     }
     // Clear the search field so the tree returns to normal.
     try {
