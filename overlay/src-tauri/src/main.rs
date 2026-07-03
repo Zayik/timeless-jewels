@@ -32,6 +32,14 @@ const SOCKET_GRAPHS_JSON: &str = include_str!("../../src/poe2_socket_graphs.json
 // detect loop and the debug-dump hotkey) takes this lock first.
 static CAPTURE_LOCK: Mutex<()> = Mutex::new(());
 
+// Baseline frame for the auto-sweep's difference detection: the jewel-radius region captured ONCE with
+// the in-game search cleared (no halo). The Heroic Tragedy tree is full of static blue ring/glyph art
+// that occludes halos differently in every socket; subtracting this baseline cancels all that static
+// content, leaving only the halo a search ADDS. Holds (buffer, rx, ry, rw, rh) in the same BGRA layout
+// and same region rect the sweep captures, so pixels align 1:1. Set by `capture_sweep_baseline`, cleared
+// at sweep end. None ⇒ the sweep falls back to plain coverage detection.
+static SWEEP_BASELINE: Mutex<Option<(Vec<u8>, i32, i32, i32, i32)>> = Mutex::new(None);
+
 #[derive(Deserialize)]
 struct SocketGraphT {
     #[serde(rename = "socketId")]
@@ -547,54 +555,456 @@ const GLOW_COVERAGE_MIN: f64 = 0.6;
 /// (the original approach) misses it. The grey requirement (small channel spread) rejects coloured
 /// tree art — green allocation glows and gold/green jewel-ring spokes — though a blown-out spoke core
 /// can still read grey, which is why the caller also requires radial symmetry (a spoke is a stripe).
-fn is_glow_px(r: i32, g: i32, b: i32) -> bool {
+/// Default grey-glow brightness floor for the manual (`detect_glow`) path and the tests — the proven,
+/// conservative value. The auto-sweep passes its own (lower, more sensitive) floor in from JS.
+const GLOW_FLOOR: i32 = 55;
+
+fn is_glow_px(r: i32, g: i32, b: i32, floor: i32) -> bool {
     let mx = r.max(g).max(b);
     let mn = r.min(g).min(b);
-    r > 55 && g > 55 && b > 55 && (mx - mn) < 40
+    r > floor && g > floor && b > floor && (mx - mn) < 40
 }
 
-/// True if the node centred at (`cx`,`cy`) in physical px carries the search-highlight halo: a
-/// grey glow is present in at least `GLOW_COVERAGE_MIN` of the directions around it (sampled at
-/// several radii spanning the icon edge). Requiring glow in MOST directions is what separates the
-/// radially-symmetric highlight from a bright spoke or a one-sided sunburst that only lights a
-/// couple of directions. Robust to a few px of pose error and to icon_r being slightly off (a
-/// direction is lit if any of its radii hits the halo). `icon_r` is the on-screen node-icon radius
-/// in px (JS derives it from the locked ring radius × zoom).
-fn glow_at(buf: &[u8], w: usize, h: usize, cx: f64, cy: f64, icon_r: f64) -> bool {
-    use std::f64::consts::PI;
-    if icon_r < 3.0 {
-        return false;
+/// True if the node centred at (`cx`,`cy`) in physical px carries the search-highlight halo: a grey glow
+/// is present in at least `coverage` of the directions around it (sampled at several radii spanning the
+/// icon edge). Requiring glow in MOST directions is what separates the radially-symmetric highlight from
+/// a bright spoke or a one-sided sunburst that only lights a couple of directions. Robust to a few px of
+/// pose error and to icon_r being slightly off (a direction is lit if any of its radii hits the halo).
+///
+/// `floor`/`coverage` are the sensitivity knobs: a lower `floor` detects a dimmer halo (catches the
+/// highlight earlier in its fade-in and deeper into a pulse trough); a lower `coverage` tolerates a
+/// partly-occluded halo. Because `is_glow_px` is channel-order-invariant (all three > floor, plus a
+/// max−min spread test), this gives the same result on an RGBA or a BGRA buffer — so the sweep path can
+/// skip the BGRA→RGBA byte-swap and feed the raw GDI buffer straight in.
+///
+/// The angular extent (degrees) covered by the lit directions: 360 minus the single largest gap between
+/// consecutive lit directions (circularly). A radially-symmetric halo — even one with an occluded band,
+/// leaving two opposite caps — wraps around the node and scores high; a one-sided cluster (a neighbour's
+/// halo bleeding onto this node's annulus) scores low. Used as the anti-bleed guard in diff mode.
+fn angular_span_deg(lit: &[bool; GLOW_ANGLES]) -> f64 {
+    let idx: Vec<usize> = (0..GLOW_ANGLES).filter(|&k| lit[k]).collect();
+    if idx.len() < 2 {
+        return 0.0;
     }
-    let is_glow = |px: f64, py: f64| -> Option<bool> {
+    let step = 360.0 / GLOW_ANGLES as f64;
+    let mut largest_gap = 0usize;
+    for w in 0..idx.len() {
+        let cur = idx[w];
+        let next = idx[(w + 1) % idx.len()];
+        let gap = (next + GLOW_ANGLES - cur) % GLOW_ANGLES; // forward circular distance in steps
+        largest_gap = largest_gap.max(gap);
+    }
+    (GLOW_ANGLES - largest_gap) as f64 * step
+}
+
+/// Sample ONE captured frame and return, for the node centred at (`cx`,`cy`), which of the
+/// `GLOW_ANGLES` directions show the search halo, plus how many directions were on-frame.
+///
+/// A direction is lit if any of its `GLOW_RADII` samples is a grey glow (`is_glow_px`). With
+/// `baseline = Some(base)` (difference mode, the auto-sweep), the sample must ALSO be `added_margin`
+/// brighter (min channel) than the same pixel in `base` — the region captured with the search cleared —
+/// so only the halo a search ADDS counts and all the static blue ring/glyph art cancels.
+/// `baseline = None` (manual `detect_glow` / tests) uses the raw grey-glow test.
+///
+/// The CALLER decides what the flags mean: `glow_at` applies legacy full-circle coverage to a single
+/// frame; `sweep_glow` ORs these flags across the whole poll window — so each direction uses its
+/// BRIGHTEST frame — before applying the partial-arc + span test (`arc_passes`). That accumulation is
+/// what stops a node from being missed when its visible arc is present across the window but never
+/// complete in any single frame (fade-in, pulse, ring flicker).
+fn glow_dirs(
+    buf: &[u8],
+    w: usize,
+    h: usize,
+    cx: f64,
+    cy: f64,
+    icon_r: f64,
+    floor: i32,
+    baseline: Option<&[u8]>,
+    added_margin: i32,
+) -> ([bool; GLOW_ANGLES], usize) {
+    use std::f64::consts::PI;
+    let mut lit_dirs = [false; GLOW_ANGLES];
+    if icon_r < 3.0 {
+        return (lit_dirs, 0);
+    }
+    let is_lit = |px: f64, py: f64| -> Option<bool> {
         let (ix, iy) = (px.round() as i64, py.round() as i64);
         if ix < 0 || iy < 0 || ix as usize >= w || iy as usize >= h {
             return None;
         }
         let i = (iy as usize * w + ix as usize) * 4;
-        Some(is_glow_px(buf[i] as i32, buf[i + 1] as i32, buf[i + 2] as i32))
+        let (r, g, b) = (buf[i] as i32, buf[i + 1] as i32, buf[i + 2] as i32);
+        let glow = is_glow_px(r, g, b, floor);
+        let lit = match baseline {
+            Some(base) if glow => {
+                let cur_min = r.min(g).min(b);
+                let base_min = (base[i] as i32).min(base[i + 1] as i32).min(base[i + 2] as i32);
+                cur_min - base_min >= added_margin
+            }
+            Some(_) => false,
+            None => glow,
+        };
+        Some(lit)
     };
-    let (mut lit, mut on_screen) = (0usize, 0usize);
+    let mut on_screen = 0usize;
     for k in 0..GLOW_ANGLES {
         let a = 2.0 * PI * k as f64 / GLOW_ANGLES as f64;
         let (c, s) = (a.cos(), a.sin());
-        let mut any_sample = false;
-        let mut any_glow = false;
+        let (mut any_sample, mut any_lit) = (false, false);
         for &m in &GLOW_RADII {
             let r = icon_r * m;
-            if let Some(g) = is_glow(cx + r * c, cy + r * s) {
+            if let Some(l) = is_lit(cx + r * c, cy + r * s) {
                 any_sample = true;
-                any_glow |= g;
+                any_lit |= l;
             }
         }
         if any_sample {
             on_screen += 1;
         }
-        if any_glow {
-            lit += 1;
+        if any_lit {
+            lit_dirs[k] = true;
         }
     }
-    // Need most directions on-screen (reject a node hanging off the frame edge) and most of them lit.
-    on_screen >= GLOW_ANGLES * 3 / 4 && (lit as f64 / GLOW_ANGLES as f64) >= GLOW_COVERAGE_MIN
+    (lit_dirs, on_screen)
+}
+
+/// The difference-mode decision applied to the directions accumulated across the poll window: most
+/// directions on-frame, at least `min_arc` lit, and those lit directions spanning ≥ `min_spread_deg`
+/// (the span guard rejects a neighbour's one-sided halo bleed — the lone dynamic false-positive source).
+fn arc_passes(lit_dirs: &[bool; GLOW_ANGLES], on_screen: usize, min_arc: u32, min_spread_deg: f64) -> bool {
+    if on_screen < GLOW_ANGLES * 3 / 4 {
+        return false;
+    }
+    let lit = lit_dirs.iter().filter(|&&b| b).count() as u32;
+    lit >= min_arc && angular_span_deg(lit_dirs) >= min_spread_deg
+}
+
+/// Sibling of `glow_dirs` for the brightness-peak detector and diagnostics: SAME sampling geometry, but
+/// returns the node's PEAK "added" brightness — the largest min-channel increase over the baseline among
+/// grey-glow samples — alongside the per-direction lit flags and on-frame count. The peak is tracked for
+/// every grey-glow sample (not just those clearing `added_margin`), so a detector can watch the glow
+/// RAMP and decide when it has stopped rising; the `lit_dirs` still apply the `added_margin` gate so the
+/// span guard sees only confidently-lit directions. With `baseline = None` the added value is the raw
+/// min-channel of grey-glow samples.
+fn glow_brightness(
+    buf: &[u8],
+    w: usize,
+    h: usize,
+    cx: f64,
+    cy: f64,
+    icon_r: f64,
+    floor: i32,
+    baseline: Option<&[u8]>,
+    added_margin: i32,
+) -> (i32, [bool; GLOW_ANGLES], usize) {
+    use std::f64::consts::PI;
+    let mut lit_dirs = [false; GLOW_ANGLES];
+    let mut peak = 0i32;
+    if icon_r < 3.0 {
+        return (0, lit_dirs, 0);
+    }
+    // Per grey-glow sample: (lit per the added_margin gate, added min-channel brightness over baseline).
+    let sample = |px: f64, py: f64| -> Option<(bool, i32)> {
+        let (ix, iy) = (px.round() as i64, py.round() as i64);
+        if ix < 0 || iy < 0 || ix as usize >= w || iy as usize >= h {
+            return None;
+        }
+        let i = (iy as usize * w + ix as usize) * 4;
+        let (r, g, b) = (buf[i] as i32, buf[i + 1] as i32, buf[i + 2] as i32);
+        if !is_glow_px(r, g, b, floor) {
+            return Some((false, 0));
+        }
+        let cur_min = r.min(g).min(b);
+        let added = match baseline {
+            Some(base) => {
+                let base_min = (base[i] as i32).min(base[i + 1] as i32).min(base[i + 2] as i32);
+                cur_min - base_min
+            }
+            None => cur_min,
+        };
+        let lit = match baseline {
+            Some(_) => added >= added_margin,
+            None => true,
+        };
+        Some((lit, added))
+    };
+    let mut on_screen = 0usize;
+    for k in 0..GLOW_ANGLES {
+        let a = 2.0 * PI * k as f64 / GLOW_ANGLES as f64;
+        let (c, s) = (a.cos(), a.sin());
+        let (mut any_sample, mut any_lit, mut dir_peak) = (false, false, 0i32);
+        for &m in &GLOW_RADII {
+            let r = icon_r * m;
+            if let Some((l, added)) = sample(cx + r * c, cy + r * s) {
+                any_sample = true;
+                any_lit |= l;
+                dir_peak = dir_peak.max(added);
+            }
+        }
+        if any_sample {
+            on_screen += 1;
+        }
+        if any_lit {
+            lit_dirs[k] = true;
+        }
+        peak = peak.max(dir_peak);
+    }
+    (peak, lit_dirs, on_screen)
+}
+
+/// One polled frame plus everything a detector needs to sample it. `frame` is the raw GDI region buffer
+/// (BGRA, channel-order-invariant for the grey tests); coordinates are physical px, so a node's region-
+/// local centre is `(positions[i][0] - rx, positions[i][1] - ry)`.
+struct FrameCtx<'a> {
+    frame: &'a [u8],
+    w: usize,
+    h: usize,
+    positions: &'a [[f64; 2]],
+    rx: i32,
+    ry: i32,
+    icon_r: f64,
+    baseline: Option<&'a [u8]>,
+    skip: &'a [bool],
+}
+
+impl FrameCtx<'_> {
+    fn skipped(&self, i: usize) -> bool {
+        self.skip.get(i).copied().unwrap_or(false)
+    }
+    /// Region-local centre of node `i`.
+    fn center(&self, i: usize) -> (f64, f64) {
+        (self.positions[i][0] - self.rx as f64, self.positions[i][1] - self.ry as f64)
+    }
+}
+
+/// A swappable glow-detection strategy. The `sweep_glow` driver owns capture + early-exit and feeds each
+/// polled frame to `observe`; the detector folds it into per-node state and exposes the running verdict.
+/// Keeping the decision behind this trait lets the strategies be A/B-tested live (selected by a string
+/// from JS) without touching the capture loop.
+trait GlowDetector {
+    /// Fold one polled frame into per-node state. Implementations must ignore skipped / already-lit nodes.
+    fn observe(&mut self, ctx: &FrameCtx);
+    /// Current lit/not-lit verdict, one per node (false for skipped nodes).
+    fn verdict(&self) -> &[bool];
+    /// True if any not-yet-lit node's glow is still brightening — the driver holds the early-exit open
+    /// until this is false so a slow-ramping sibling node is never clipped. Default: nothing rising.
+    fn any_rising(&self) -> bool {
+        false
+    }
+}
+
+/// `"arc"` (and `"arc_adaptive"`) — the shipped difference-mode logic, now behind the trait. Each frame
+/// ORs the lit directions into a per-node accumulator and decides on the union via `arc_passes`, so a
+/// halo present only piecemeal across the window (fade-in, pulse, ring flicker) still registers. With
+/// `adaptive`, the required arc is scaled by the fraction of directions that COULD show a halo — those
+/// not already lit by static ring/glyph art in the baseline — so a ring-occluded edge node is judged on
+/// its visible side instead of a fixed `min_arc`.
+struct ArcDetector {
+    lit: Vec<bool>,
+    acc_dirs: Vec<[bool; GLOW_ANGLES]>,
+    acc_on: Vec<usize>,
+    floor: i32,
+    added_margin: i32,
+    min_arc: u32,
+    min_spread_deg: f64,
+    adaptive: bool,
+    /// Per-node count of baseline-visible (non-occluded) directions; computed once on the first frame
+    /// that carries a baseline. `None` until then (and stays `None` in no-baseline / non-adaptive runs).
+    visible_count: Option<Vec<u32>>,
+}
+
+impl ArcDetector {
+    fn new(n: usize, floor: i32, added_margin: i32, min_arc: u32, min_spread_deg: f64, adaptive: bool) -> Self {
+        ArcDetector {
+            lit: vec![false; n],
+            acc_dirs: vec![[false; GLOW_ANGLES]; n],
+            acc_on: vec![0; n],
+            floor,
+            added_margin,
+            min_arc,
+            min_spread_deg,
+            adaptive,
+            visible_count: None,
+        }
+    }
+
+    /// A baseline direction is OCCLUDED (can't reveal a halo) when its art is already bright — high
+    /// max-channel at any sampled radius covers both grey glyphs and the coloured blue ring. Visible =
+    /// not occluded. Returns how many of the GLOW_ANGLES directions are visible for node `i`.
+    fn count_visible(ctx: &FrameCtx, base: &[u8], i: usize) -> u32 {
+        use std::f64::consts::PI;
+        const OCC_FLOOR: i32 = 60;
+        let (cx, cy) = ctx.center(i);
+        if ctx.icon_r < 3.0 {
+            return 0;
+        }
+        let mut visible = 0u32;
+        for k in 0..GLOW_ANGLES {
+            let a = 2.0 * PI * k as f64 / GLOW_ANGLES as f64;
+            let (c, s) = (a.cos(), a.sin());
+            let mut on_screen = false;
+            let mut occluded = false;
+            for &m in &GLOW_RADII {
+                let r = ctx.icon_r * m;
+                let (px, py) = (cx + r * c, cy + r * s);
+                let (ix, iy) = (px.round() as i64, py.round() as i64);
+                if ix < 0 || iy < 0 || ix as usize >= ctx.w || iy as usize >= ctx.h {
+                    continue;
+                }
+                on_screen = true;
+                let idx = (iy as usize * ctx.w + ix as usize) * 4;
+                let mx = (base[idx] as i32).max(base[idx + 1] as i32).max(base[idx + 2] as i32);
+                if mx > OCC_FLOOR {
+                    occluded = true;
+                }
+            }
+            if on_screen && !occluded {
+                visible += 1;
+            }
+        }
+        visible
+    }
+}
+
+impl GlowDetector for ArcDetector {
+    fn observe(&mut self, ctx: &FrameCtx) {
+        // First baseline-carrying frame: precompute each node's visible-direction count for adaptive mode.
+        if self.adaptive && self.visible_count.is_none() {
+            if let Some(base) = ctx.baseline {
+                let counts = (0..ctx.positions.len()).map(|i| Self::count_visible(ctx, base, i)).collect();
+                self.visible_count = Some(counts);
+            }
+        }
+        for i in 0..ctx.positions.len() {
+            if ctx.skipped(i) || self.lit[i] {
+                continue;
+            }
+            let (cx, cy) = ctx.center(i);
+            let (dirs, on) = glow_dirs(
+                ctx.frame, ctx.w, ctx.h, cx, cy, ctx.icon_r, self.floor, ctx.baseline, self.added_margin,
+            );
+            for k in 0..GLOW_ANGLES {
+                self.acc_dirs[i][k] |= dirs[k];
+            }
+            self.acc_on[i] = self.acc_on[i].max(on);
+            // Adaptive: require an arc proportional to the visible directions (never below 2), so a node
+            // the ring covers most of is judged on the little it can show. Falls back to `min_arc` until
+            // the visible counts are known (no baseline yet).
+            let need = match (self.adaptive, self.visible_count.as_ref()) {
+                (true, Some(vc)) => {
+                    let scaled = (vc[i] as f64 * self.min_arc as f64 / GLOW_ANGLES as f64).round() as u32;
+                    scaled.clamp(2, self.min_arc)
+                }
+                _ => self.min_arc,
+            };
+            if arc_passes(&self.acc_dirs[i], self.acc_on[i], need, self.min_spread_deg) {
+                self.lit[i] = true;
+            }
+        }
+    }
+    fn verdict(&self) -> &[bool] {
+        &self.lit
+    }
+}
+
+/// `"peak"` — the brightness-magnitude detector. Diagnostic captures (Undying Hate) showed the search
+/// halo arrives FULL — 16/16 directions, +150-230 added min-channel over baseline — within the first
+/// poll (~256ms), then keeps RISING for the rest of the window without ever plateauing. So "wait for the
+/// glow to stop rising" was exactly wrong: it missed steadily-ramping nodes (still climbing at budget)
+/// while latching a slower node during an early near-flat trough. Instead we light a node as soon as its
+/// glow is unambiguously PRESENT — accumulated brightness ≥ `peak_delta`, a full-enough arc
+/// (`on_screen ≥ ¾` spanning ≥ `min_spread_deg`, which rejects one-sided neighbour bleed) — held for a
+/// short `debounce` (consecutive frames) so a single fluke frame can't trip it. Judging by accumulated
+/// brightness + span (not a fixed per-frame floor or a min direction COUNT) keeps it occlusion-tolerant.
+struct PeakDetector {
+    lit: Vec<bool>,
+    running_max: Vec<i32>,
+    hold: Vec<u32>,   // consecutive frames the full light condition has held (debounce counter)
+    rising: Vec<bool>, // glow on its way up but not yet over the bar — holds the early-exit window open
+    acc_dirs: Vec<[bool; GLOW_ANGLES]>,
+    acc_on: Vec<usize>,
+    floor: i32,
+    added_margin: i32,
+    min_spread_deg: f64,
+    peak_delta: i32,
+    debounce: u32,
+}
+
+impl PeakDetector {
+    fn new(
+        n: usize,
+        floor: i32,
+        added_margin: i32,
+        min_spread_deg: f64,
+        peak_delta: i32,
+        debounce: u32,
+    ) -> Self {
+        PeakDetector {
+            lit: vec![false; n],
+            running_max: vec![0; n],
+            hold: vec![0; n],
+            rising: vec![false; n],
+            acc_dirs: vec![[false; GLOW_ANGLES]; n],
+            acc_on: vec![0; n],
+            floor,
+            added_margin,
+            min_spread_deg,
+            peak_delta,
+            debounce: debounce.max(1),
+        }
+    }
+}
+
+impl GlowDetector for PeakDetector {
+    fn observe(&mut self, ctx: &FrameCtx) {
+        for i in 0..ctx.positions.len() {
+            if ctx.skipped(i) || self.lit[i] {
+                continue;
+            }
+            let (cx, cy) = ctx.center(i);
+            let (peak, dirs, on) = glow_brightness(
+                ctx.frame, ctx.w, ctx.h, cx, cy, ctx.icon_r, self.floor, ctx.baseline, self.added_margin,
+            );
+            for k in 0..GLOW_ANGLES {
+                self.acc_dirs[i][k] |= dirs[k];
+            }
+            self.acc_on[i] = self.acc_on[i].max(on);
+            let prev_max = self.running_max[i];
+            self.running_max[i] = prev_max.max(peak);
+
+            // The glow is present once it's bright enough AND covers a wide enough arc (accumulated, so a
+            // direction counts from its brightest frame). Require it to hold for `debounce` frames.
+            let bright = self.running_max[i] >= self.peak_delta;
+            let on_ok = self.acc_on[i] >= GLOW_ANGLES * 3 / 4;
+            let span_ok = angular_span_deg(&self.acc_dirs[i]) >= self.min_spread_deg;
+            let present = bright && on_ok && span_ok;
+            self.hold[i] = if present { self.hold[i] + 1 } else { 0 };
+            // "Rising" = the glow is climbing toward the bar but not yet confirmed — keeps the driver's
+            // early-exit open for a node whose arc is still filling in, so a late sibling isn't clipped.
+            self.rising[i] = !present && peak > prev_max && self.running_max[i] >= self.peak_delta / 2;
+            if self.hold[i] >= self.debounce {
+                self.lit[i] = true;
+                self.rising[i] = false;
+            }
+        }
+    }
+    fn verdict(&self) -> &[bool] {
+        &self.lit
+    }
+    fn any_rising(&self) -> bool {
+        self.rising.iter().zip(self.lit.iter()).any(|(&r, &l)| r && !l)
+    }
+}
+
+/// `glow_at` — the manual `detect_glow` / unit-test path: original full-circle coverage on a single
+/// frame, difference-mode OFF. The auto-sweep uses `glow_dirs` + `arc_passes` over many frames instead.
+fn glow_at(buf: &[u8], w: usize, h: usize, cx: f64, cy: f64, icon_r: f64) -> bool {
+    let (dirs, on_screen) = glow_dirs(buf, w, h, cx, cy, icon_r, GLOW_FLOOR, None, 0);
+    if on_screen < GLOW_ANGLES * 3 / 4 {
+        return false;
+    }
+    let lit = dirs.iter().filter(|&&b| b).count();
+    (lit as f64 / GLOW_ANGLES as f64) >= GLOW_COVERAGE_MIN
 }
 
 /// True if the captured frame still shows THIS overlay's own drawing. The overlay draws its target
@@ -628,36 +1038,527 @@ fn frame_has_overlay(buf: &[u8], w: usize, h: usize) -> bool {
     false
 }
 
-/// Capture the primary monitor and report, for each candidate screen position (physical px), whether
-/// that node has the search-highlight halo (see `glow_at`). `icon_r` is the expected node-icon radius
-/// in px (the JS side derives it from the locked ring radius × zoom). The JS side hides the overlay
-/// before calling, but the OS capture can race the compositor and still grab a frame with the overlay
-/// drawn — whose white "to-do" node rings read as grey halos and light up nearly every node. So we
-/// re-capture until the overlay sentinel (`frame_has_overlay`) is gone, then detect on that clean
-/// frame. This is the core of the search-sweep capture method.
+/// Physical pixel size of the primary monitor (its top-left is the desktop origin 0,0, which is the
+/// space the JS node positions live in). Cheap — enumerates monitors, no capture.
+fn primary_monitor_size() -> Result<(i32, i32), String> {
+    let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
+    let m = monitors
+        .into_iter()
+        .find(|m| m.is_primary())
+        .ok_or("no primary monitor")?;
+    Ok((m.width() as i32, m.height() as i32))
+}
+
+/// GDI BitBlt capture of a sub-rectangle of the desktop (physical px). Returns the pixel buffer for just
+/// that rectangle — far cheaper than grabbing the whole screen when we only sample a handful of nodes
+/// inside the jewel radius. This mirrors what xcap does internally (`Monitor::capture_image` is a full-
+/// monitor BitBlt of the desktop DC), restricted to a region; it works for the windowed/borderless game
+/// the overlay requires. Holds CAPTURE_LOCK so it never races another capture.
+///
+/// GDI hands back BGRA. With `swap = true` the channels are flipped to RGBA so `frame_has_overlay`'s
+/// colour test reads correctly; the sweep path passes `swap = false` and skips that whole-buffer pass,
+/// since `glow_at` is channel-order-invariant (one fewer O(area) pass per polled frame).
+fn capture_region(rx: i32, ry: i32, rw: i32, rh: i32, swap: bool) -> Result<(Vec<u8>, u32, u32), String> {
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HGDIOBJ,
+        SRCCOPY,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+
+    if rw <= 0 || rh <= 0 {
+        return Err("capture_region: non-positive size".into());
+    }
+    let _guard = CAPTURE_LOCK.lock().map_err(|_| "capture lock poisoned")?;
+    unsafe {
+        let hwnd = GetDesktopWindow();
+        let screen_dc = GetDC(hwnd);
+        if screen_dc.is_invalid() {
+            return Err("GetDC(desktop) failed".into());
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            ReleaseDC(hwnd, screen_dc);
+            return Err("CreateCompatibleDC failed".into());
+        }
+        let bitmap = CreateCompatibleBitmap(screen_dc, rw, rh);
+        if bitmap.is_invalid() {
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(hwnd, screen_dc);
+            return Err("CreateCompatibleBitmap failed".into());
+        }
+        let prev = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
+        let blt = BitBlt(mem_dc, 0, 0, rw, rh, screen_dc, rx, ry, SRCCOPY);
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: rw,
+                biHeight: -rh, // negative = top-down rows, matching the rest of the pipeline
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: 0,
+                biSizeImage: (rw * rh * 4) as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut buffer = vec![0u8; (rw * rh * 4) as usize];
+        let scanlines = GetDIBits(
+            mem_dc,
+            bitmap,
+            0,
+            rh as u32,
+            Some(buffer.as_mut_ptr().cast()),
+            &mut bi,
+            DIB_RGB_COLORS,
+        );
+        // Always release the GDI objects, on every path, before reporting failure.
+        SelectObject(mem_dc, prev);
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(hwnd, screen_dc);
+        if blt.is_err() {
+            return Err("BitBlt failed".into());
+        }
+        if scanlines == 0 {
+            return Err("GetDIBits failed".into());
+        }
+        // GDI hands back BGRA; swap to RGBA so frame_has_overlay/xcap see the same order. The sweep path
+        // (glow_at only, channel-order-invariant) passes swap = false and skips this whole-buffer pass.
+        if swap {
+            for px in buffer.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+        }
+        Ok((buffer, rw as u32, rh as u32))
+    }
+}
+
+/// Bounding rectangle (physical px, clamped to the primary monitor) that encloses every sampled node
+/// plus the outermost glow sample radius (icon_r × the max GLOW_RADII multiple) and a little slack, so a
+/// notable sitting right at the radius edge keeps its full halo in frame. We capture ONLY this rectangle,
+/// never the whole screen. Returns `(rx, ry, rw, rh)`. Shared by `detect_glow` and `sweep_glow` (DRY).
+fn glow_region(positions: &[[f64; 2]], icon_r: f64) -> Result<(i32, i32, i32, i32), String> {
+    let margin = (icon_r * GLOW_RADII[GLOW_RADII.len() - 1]).ceil() as i64 + 8;
+    let (mut x0, mut y0, mut x1, mut y1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+    for p in positions {
+        x0 = x0.min(p[0] as i64 - margin);
+        y0 = y0.min(p[1] as i64 - margin);
+        x1 = x1.max(p[0] as i64 + margin);
+        y1 = y1.max(p[1] as i64 + margin);
+    }
+    // Clamp to the primary monitor. BitBlt past the edge would just return black, but clamping keeps the
+    // buffer no larger than needed (off-screen nodes are already rejected JS-side before the sweep).
+    let (mon_w, mon_h) = primary_monitor_size()?;
+    let rx = x0.clamp(0, mon_w as i64) as i32;
+    let ry = y0.clamp(0, mon_h as i64) as i32;
+    let rw = ((x1 + 1).clamp(0, mon_w as i64) - rx as i64).max(1) as i32;
+    let rh = ((y1 + 1).clamp(0, mon_h as i64) - ry as i64).max(1) as i32;
+    Ok((rx, ry, rw, rh))
+}
+
+/// Capture only the jewel-radius region and report, for each candidate screen position (physical px),
+/// whether that node has the search-highlight halo (see `glow_at`). `icon_r` is the expected node-icon
+/// radius in px (the JS side derives it from the locked ring radius × zoom). The JS side hides the
+/// overlay before calling, but the OS capture can race the compositor and still grab a frame with the
+/// overlay drawn — whose white "to-do" node rings read as grey halos and light up nearly every node. So
+/// we re-capture until the overlay sentinel (`frame_has_overlay`) is gone, then detect on that clean
+/// frame. This is the manual (non-sweep) single-shot path; the auto-sweep uses `sweep_glow`, which polls
+/// adaptively and skips this overlay retry (the overlay is hidden for the whole sweep).
 #[tauri::command]
 fn detect_glow(positions: Vec<[f64; 2]>, icon_r: f64) -> Result<Vec<bool>, String> {
-    let (mut frame, mut w, mut h) = capture_primary()?;
+    if positions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (rx, ry, rw, rh) = glow_region(&positions, icon_r)?;
+
+    let cap_t = std::time::Instant::now();
+    let (mut frame, mut w, mut h) = capture_region(rx, ry, rw, rh, true)?;
+    let mut polls = 0u32;
     for _ in 0..8 {
         if !frame_has_overlay(&frame, w as usize, h as usize) {
             break;
         }
+        polls += 1;
         std::thread::sleep(std::time::Duration::from_millis(25));
-        let cap = capture_primary()?;
+        let cap = capture_region(rx, ry, rw, rh, true)?;
         frame = cap.0;
         w = cap.1;
         h = cap.2;
     }
     let (wu, hu) = (w as usize, h as usize);
-    Ok(positions
+    let glow_t = std::time::Instant::now();
+    // Sample in region-local coordinates (subtract the region origin).
+    let out: Vec<bool> = positions
         .iter()
-        .map(|p| glow_at(&frame, wu, hu, p[0], p[1], icon_r))
-        .collect())
+        .map(|p| glow_at(&frame, wu, hu, p[0] - rx as f64, p[1] - ry as f64, icon_r))
+        .collect();
+    if sweep_debug() {
+        eprintln!(
+            "[sweep] detect_glow region={rw}x{rh} captures={} overlay_polls={polls} total={}ms glow={}us",
+            polls + 1,
+            cap_t.elapsed().as_millis(),
+            glow_t.elapsed().as_micros(),
+        );
+    }
+    Ok(out)
+}
+
+/// Profiling toggle for the sweep path. Set `SWEEP_DEBUG=1` in the overlay's environment to print
+/// per-call timing (region size, capture/overlay-poll counts, glow time) to stderr. Off by default so
+/// the logging can live in the tree without spamming a normal run.
+fn sweep_debug() -> bool {
+    std::env::var("SWEEP_DEBUG").map(|v| v != "0" && !v.is_empty()).unwrap_or(false)
+}
+
+/// Diagnostic recorder for the auto-sweep (`diag = true` only; zero cost otherwise). For each polled
+/// frame it samples every node's peak added-brightness into a per-node trajectory and keeps the region
+/// buffer at three moments (start / mid-budget / last). On flush it writes one JSON line per search to
+/// `<temp>/poe2_sweep_diag/sweep.jsonl` plus the three region PNGs — so the real glow ramp/plateau shape
+/// and render-tail can be read from data instead of guessed (this is the "what data do we need" step).
+struct DiagRecorder {
+    rw: usize,
+    rh: usize,
+    budget_ms: u128,
+    traj: Vec<Vec<(u64, i32)>>,
+    start: Option<Vec<u8>>,
+    mid: Option<Vec<u8>>,
+    last: Option<Vec<u8>>,
+}
+
+impl DiagRecorder {
+    fn new(n: usize, rw: usize, rh: usize, budget_ms: u64) -> Self {
+        DiagRecorder {
+            rw,
+            rh,
+            budget_ms: budget_ms as u128,
+            traj: vec![Vec::new(); n],
+            start: None,
+            mid: None,
+            last: None,
+        }
+    }
+
+    fn record(&mut self, elapsed: u128, ctx: &FrameCtx, floor: i32, added_margin: i32) {
+        for i in 0..ctx.positions.len() {
+            let (cx, cy) = ctx.center(i);
+            let (peak, _, _) = glow_brightness(
+                ctx.frame, ctx.w, ctx.h, cx, cy, ctx.icon_r, floor, ctx.baseline, added_margin,
+            );
+            self.traj[i].push((elapsed as u64, peak));
+        }
+        if self.start.is_none() {
+            self.start = Some(ctx.frame.to_vec());
+        }
+        if self.mid.is_none() && elapsed >= self.budget_ms / 2 {
+            self.mid = Some(ctx.frame.to_vec());
+        }
+        self.last = Some(ctx.frame.to_vec());
+    }
+
+    /// BGRA region buffer → RGBA PNG at `path`.
+    fn save_png(buf: &[u8], w: usize, h: usize, path: &std::path::Path) -> Result<(), String> {
+        let mut rgba = vec![0u8; w * h * 4];
+        for (o, px) in buf.chunks_exact(4).enumerate() {
+            let i = o * 4;
+            rgba[i] = px[2];
+            rgba[i + 1] = px[1];
+            rgba[i + 2] = px[0];
+            rgba[i + 3] = 255;
+        }
+        let img = image::RgbaImage::from_raw(w as u32, h as u32, rgba).ok_or("diag: bad image dims")?;
+        img.save(path).map_err(|e| e.to_string())
+    }
+
+    fn flush(
+        self,
+        positions: &[[f64; 2]],
+        verdict: &[bool],
+        skip: &[bool],
+        first_lit_ms: u128,
+        meta: serde_json::Value,
+        baseline: Option<&[u8]>,
+    ) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut dir = std::env::temp_dir();
+        dir.push("poe2_sweep_diag");
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        // Region snapshots: the glow at start/mid/last, plus the cleared-search baseline (the occlusion
+        // reference — which directions of each node the static ring/glyph art already covers).
+        for (tag, buf) in [
+            ("start", self.start.as_deref()),
+            ("mid", self.mid.as_deref()),
+            ("last", self.last.as_deref()),
+            ("baseline", baseline),
+        ] {
+            if let Some(b) = buf {
+                let mut p = dir.clone();
+                p.push(format!("sweep_{seq}_{tag}.png"));
+                let _ = Self::save_png(b, self.rw, self.rh, &p);
+            }
+        }
+        let nodes: Vec<serde_json::Value> = (0..positions.len())
+            .map(|i| {
+                serde_json::json!({
+                    "pos": positions[i],
+                    "lit": verdict.get(i).copied().unwrap_or(false),
+                    "skip": skip.get(i).copied().unwrap_or(false),
+                    "traj": self.traj[i],
+                })
+            })
+            .collect();
+        // `meta` (label, strategy, all tunables) is merged in so every line is self-describing.
+        let mut line = serde_json::json!({
+            "seq": seq,
+            "first_lit_ms": first_lit_ms as u64,
+            "region": [self.rw, self.rh],
+            "nodes": nodes,
+        });
+        if let (Some(obj), Some(extra)) = (line.as_object_mut(), meta.as_object()) {
+            for (k, v) in extra {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        let mut path = dir.clone();
+        path.push("sweep.jsonl");
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "{line}");
+        }
+        if sweep_debug() {
+            eprintln!("[sweep] diag wrote seq={seq} -> {}", dir.to_string_lossy());
+        }
+    }
+}
+
+/// Adaptive glow capture for the auto-sweep. After the JS side types a result-notable name into the
+/// in-game search, this polls the jewel-radius region repeatedly across the budget and unions the glow
+/// result for each position across every frame — densely sampling the whole window covers the search
+/// highlight's fade-in/pulse (strictly better than the old two fixed looks). Unlike `detect_glow` it does
+/// NOT run the `frame_has_overlay` retry loop: the overlay layer is hidden for the entire sweep, so there
+/// is nothing to wait out, and that retry could spuriously max out (200ms × calls) when a socket's tree
+/// art trips the orange/magenta sentinel — that removed waste is the real speed win.
+///
+/// Early-exit is ASYMMETRIC, which is what makes it both fast and safe:
+/// - A detected glow is positive proof. Once any node lights we keep polling only `confirm_ms` longer
+///   (resetting that countdown each time a NEW node lights), then stop. A single search can light more
+///   than one in-radius node — two bases that transform to the same notable, or PoE2's substring search
+///   matching a longer notable name — and those can render a frame or two apart, so the confirm window
+///   lets the co-matches all appear before we move on (the captures prove the glow is steady once up, so
+///   `confirm_ms` only has to cover render skew, not a pulse). This is the speed win on the ~half of
+///   searches that match something.
+/// - The ABSENCE of glow is ambiguous (no-match vs not-rendered-yet are indistinguishable), so if nothing
+///   has lit we run the FULL `budget_ms`. That is the only way to be sure a search truly matched nothing,
+///   so negatives never early-exit — no false negatives.
+/// Stale-highlight safety: `start_ms` must outlast the previous search's fading glow, or a leftover lit
+/// node would falsely trip the confirm-exit before the real highlight renders (the bug the old too-short
+/// "settled" exit hit). Set `confirm_ms` >= `budget_ms` to disable early-exit entirely.
+///
+/// Tunables, all supplied by JS so they tune without a recompile:
+/// - `start_ms`     — initial dwell before the first capture (search-render latency + stale-glow clear).
+/// - `poll_ms`      — sleep between captures.
+/// - `budget_ms`    — total window for the no-match case; must cover the game's highlight-render tail.
+/// - `confirm_ms`   — after a node lights, keep polling this long for co-matches, then exit early.
+/// - `glow_floor`   — grey-glow brightness floor; LOWER = more sensitive (detects a dimmer/earlier halo).
+/// - `added_margin`/`min_arc`/`min_spread_deg` — difference-mode knobs (see `glow_dirs`/`arc_passes`): a
+///                    direction counts only where the halo is `added_margin` brighter than the baseline;
+///                    a node is a hit once ≥ `min_arc` such directions — ACCUMULATED across the poll
+///                    window — span ≥ `min_spread_deg`. Reliable per-socket because the static art cancels.
+/// - `skip`         — per-position flags for nodes the sweep has ALREADY recorded. These are ignored
+///                    entirely: not detected, and crucially they can't flip `any_lit` or reset the confirm
+///                    countdown. That stops a previous search's still-fading highlight (always on an
+///                    already-recorded node) from starting the early-exit clock before THIS search's real
+///                    target renders — the cause of the rare "advanced too soon" miss. `skip` shorter than
+///                    `positions` (or empty) just means "skip nothing".
+/// - `strategy`     — which `GlowDetector` decides each node: `"arc"` (shipped accumulation, the control),
+///                    `"arc_adaptive"` (arc scaled by the node's baseline-visible directions, for ring-
+///                    occluded edges), or `"peak"` (brightness-trajectory: fires once the glow has stopped
+///                    rising). Unknown → `"arc"`. The early-exit also waits for `any_rising` to clear, so a
+///                    slow-ramping sibling is never clipped regardless of strategy.
+/// - `diag`         — record per-node brightness trajectories + start/mid/last region PNGs to
+///                    `<temp>/poe2_sweep_diag/` for offline analysis (off = zero cost).
+/// - `peak_delta`/`debounce_frames` — `"peak"` knobs: min accumulated added-brightness for a node's halo
+///                    to count as present, and how many consecutive present frames before firing (debounce
+///                    against a fluke frame). The halo arrives full and strong, so this fires early — it
+///                    does NOT wait for a plateau.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn sweep_glow(
+    positions: Vec<[f64; 2]>,
+    icon_r: f64,
+    start_ms: u64,
+    poll_ms: u64,
+    budget_ms: u64,
+    confirm_ms: u64,
+    glow_floor: i32,
+    added_margin: i32,
+    min_arc: u32,
+    min_spread_deg: f64,
+    skip: Vec<bool>,
+    strategy: String,
+    diag: bool,
+    peak_delta: i32,
+    debounce_frames: u32,
+    label: String,
+) -> Result<Vec<bool>, String> {
+    if positions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let skipped = |i: usize| skip.get(i).copied().unwrap_or(false);
+    let (rx, ry, rw, rh) = glow_region(&positions, icon_r)?;
+    let (wu, hu) = (rw as usize, rh as usize);
+
+    // The difference-detection baseline (captured once at sweep start with the search cleared). Only use
+    // it if its rect matches this sweep's region exactly, so pixels align; otherwise fall back to plain
+    // grey-glow (no diff). Held for the whole loop — nothing else touches SWEEP_BASELINE mid-sweep.
+    let base_guard = SWEEP_BASELINE.lock().map_err(|_| "baseline lock poisoned")?;
+    let baseline: Option<&[u8]> = match base_guard.as_ref() {
+        Some((buf, brx, bry, brw, brh))
+            if *brx == rx && *bry == ry && *brw == rw && *brh == rh && buf.len() == wu * hu * 4 =>
+        {
+            Some(buf.as_slice())
+        }
+        _ => None,
+    };
+
+    // Swappable detection strategy (see the GlowDetector impls). Unknown strings fall back to "arc" —
+    // the shipped behaviour — so a stale JS value can never break a sweep.
+    let n = positions.len();
+    let mut detector: Box<dyn GlowDetector> = match strategy.as_str() {
+        "peak" => Box::new(PeakDetector::new(
+            n, glow_floor, added_margin, min_spread_deg, peak_delta, debounce_frames,
+        )),
+        "arc_adaptive" => Box::new(ArcDetector::new(n, glow_floor, added_margin, min_arc, min_spread_deg, true)),
+        _ => Box::new(ArcDetector::new(n, glow_floor, added_margin, min_arc, min_spread_deg, false)),
+    };
+    let mut recorder = if diag { Some(DiagRecorder::new(n, wu, hu, budget_ms)) } else { None };
+
+    let t0 = std::time::Instant::now();
+    if start_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(start_ms));
+    }
+    let mut frames = 0u32;
+    let mut first_lit_ms = 0u128; // when the first node lit (relative to t0) — measures real render latency
+    let mut last_change = std::time::Instant::now(); // reset whenever a NEW (non-skipped) node lights
+    let mut any_lit = false;
+    let mut prev_lit_count = 0usize; // lit is monotonic, so a rise means a brand-new node lit this frame
+    loop {
+        // swap = false: the grey tests are channel-order-invariant, so we skip the BGRA→RGBA pass.
+        let (frame, _, _) = capture_region(rx, ry, rw, rh, false)?;
+        frames += 1;
+        let elapsed = t0.elapsed().as_millis();
+        let ctx = FrameCtx { frame: &frame, w: wu, h: hu, positions: &positions, rx, ry, icon_r, baseline, skip: &skip };
+        detector.observe(&ctx);
+        if let Some(rec) = recorder.as_mut() {
+            rec.record(elapsed, &ctx, glow_floor, added_margin);
+        }
+        let lit_count = detector.verdict().iter().filter(|&&b| b).count();
+        if lit_count > prev_lit_count {
+            prev_lit_count = lit_count;
+            last_change = std::time::Instant::now();
+            if !any_lit {
+                any_lit = true;
+                first_lit_ms = elapsed;
+            }
+        }
+        // Stop when: every NON-SKIPPED node is lit (nothing left to find); OR a glow was seen, the lit set
+        // has been stable for confirm_ms AND no unlit node's glow is still brightening (so a slow-ramping
+        // sibling is never clipped); OR the full budget elapsed (the no-match case — never exits early, so
+        // no false negatives).
+        let all_done = detector.verdict().iter().enumerate().all(|(i, &l)| l || skipped(i));
+        let confirmed =
+            any_lit && last_change.elapsed().as_millis() as u64 >= confirm_ms && !detector.any_rising();
+        if all_done || confirmed || elapsed as u64 >= budget_ms {
+            break;
+        }
+        if poll_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+        }
+    }
+    let lit = detector.verdict().to_vec();
+    if sweep_debug() {
+        eprintln!(
+            "[sweep] sweep_glow strategy={strategy} region={rw}x{rh} diff={} frames={frames} lit={}/{} first_lit={first_lit_ms}ms total={}ms",
+            baseline.is_some(),
+            lit.iter().filter(|&&b| b).count(),
+            lit.len(),
+            t0.elapsed().as_millis(),
+        );
+    }
+    if let Some(rec) = recorder {
+        // Self-describing per-search metadata so a diag line can be analysed (and reproduced) on its own.
+        let meta = serde_json::json!({
+            "label": label,
+            "strategy": strategy,
+            "diff": baseline.is_some(),
+            "frames": frames,
+            "params": {
+                "start_ms": start_ms, "poll_ms": poll_ms, "budget_ms": budget_ms, "confirm_ms": confirm_ms,
+                "glow_floor": glow_floor, "added_margin": added_margin, "min_arc": min_arc,
+                "min_spread_deg": min_spread_deg, "peak_delta": peak_delta,
+                "debounce_frames": debounce_frames,
+            },
+        });
+        rec.flush(&positions, &lit, &skip, first_lit_ms, meta, baseline);
+    }
+    drop(base_guard);
+    Ok(lit)
+}
+
+/// Capture the difference-detection baseline: the jewel-radius region (same rect the sweep samples) with
+/// the in-game search cleared, so it holds the static blue ring/glyph art and no halo. The webview calls
+/// this ONCE at the start of an auto-sweep, after clearing the search and letting the tree settle; every
+/// `sweep_glow` call then subtracts it. See `SWEEP_BASELINE` / `glow_at_t` difference mode.
+#[tauri::command]
+fn capture_sweep_baseline(positions: Vec<[f64; 2]>, icon_r: f64) -> Result<(), String> {
+    if positions.is_empty() {
+        return Err("capture_sweep_baseline: no positions".into());
+    }
+    let (rx, ry, rw, rh) = glow_region(&positions, icon_r)?;
+    let (buf, _, _) = capture_region(rx, ry, rw, rh, false)?;
+    *SWEEP_BASELINE.lock().map_err(|_| "baseline lock poisoned")? = Some((buf, rx, ry, rw, rh));
+    Ok(())
+}
+
+/// Drop the sweep baseline (called when an auto-sweep ends/cancels) so a later single-shot detection or a
+/// re-calibrated sweep never diffs against a stale frame.
+#[tauri::command]
+fn clear_sweep_baseline() -> Result<(), String> {
+    *SWEEP_BASELINE.lock().map_err(|_| "baseline lock poisoned")? = None;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Regression: with the open inventory full of Undying Hate jewels, the green-jewel clutter used
+    // to pull the RANSAC ring fit onto a large bogus circle threading the inventory panel (r≈702
+    // centred in the panel) instead of the real r≈257 socket ring. The density pre-pass in ring.rs
+    // drops those solid colour blobs; here we confirm detection lands back on the real ring. The
+    // fixture is a real Ctrl+Shift+S dump; skip if it isn't present.
+    //   cargo test inventory_jewels -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn inventory_jewels_dont_capture_the_ring() {
+        let img = match image::open("../../Screenshots/inv-fail.png") {
+            Ok(i) => i.to_rgba8(),
+            Err(_) => {
+                eprintln!("no Screenshots/inv-fail.png — skipping");
+                return;
+            }
+        };
+        let (w, h) = (img.width(), img.height());
+        let c = detect(img.as_raw(), w, h, Jewel::UndyingHate).expect("ring should be detected");
+        eprintln!("centre=({:.1},{:.1}) r={:.1} cov={:.2} resid={:.1}", c.cx, c.cy, c.r, c.coverage, c.resid);
+        // The real socket ring (verified by blanking the inventory region): centre ≈ (1384, 822), r ≈ 257.
+        assert!(c.r < 400.0, "fit a bogus oversized circle (r={}) — clutter not rejected", c.r);
+        assert!((c.cx - 1384.0).abs() < 60.0 && (c.cy - 822.0).abs() < 60.0, "centre off: ({},{})", c.cx, c.cy);
+    }
 
     // On a real frame: detect the ring, then confirm refine_pose lowers the chamfer cost (better
     // tree alignment) and keeps the pose near the ring seed, plus print the ring's accuracy.
@@ -1042,19 +1943,30 @@ async fn fetch_consensus(worker_url: String, jewel: String, seed: u32) -> Result
     Ok(text)
 }
 
-/// Type a search string into whatever window currently has focus — used to drive the in-game
-/// passive-tree search during an auto-sweep. The contributor clicks the search box once (so PoE2
-/// holds keyboard focus); the click-through, no-activate overlay never steals it, so these
-/// synthetic keystrokes land in the game. First clears the field (Ctrl+A then Delete), then types
-/// `text` as Unicode (KEYEVENTF_UNICODE) so arbitrary characters — apostrophes in names like
-/// "Mercenary's Lot" — type correctly regardless of keyboard layout. The whole sequence is one
-/// SendInput batch (atomic w.r.t. other input). NOTE: this is opt-in (an explicit sweep hotkey),
-/// never automatic — the contributor must focus the search box first or the keystrokes hit the game.
+/// Replace the in-game passive-tree search text — used to drive an auto-sweep. The contributor clicks
+/// the search box once (so PoE2 holds keyboard focus); the click-through, no-activate overlay never
+/// steals it, so these synthetic keystrokes land in the game.
+///
+/// The name is pasted straight over the current search text: stage it on the clipboard, then Ctrl+A
+/// (select all) → Ctrl+V (paste) in ONE SendInput batch. The paste replaces the selection in a single
+/// step, so the search is NEVER empty mid-swap — which is the whole point: emptying the box (a Delete, or
+/// a clear-then-replace) un-filters the tree for a frame and flashes the whole screen bright. Pasting
+/// over the selection keeps the tree filtered the entire time (old matches → new matches, no reset).
+///
+/// The staged name is deliberately LEFT on the clipboard — the earlier version restored the previous
+/// contents after a 40 ms sleep, which raced the game's Ctrl+V read: when the game hadn't pasted yet the
+/// restore clobbered the name and it pasted the old (often empty) clipboard instead, so paste appeared to
+/// "not work". Leaving the name on the clipboard removes the race entirely. Side effect: after a sweep
+/// the clipboard holds the last searched notable name.
+///
+/// An empty `text` clears the field (Ctrl+A → Delete) with no clipboard involvement — that path captures
+/// the diff baseline, which genuinely needs an empty search, and runs once per sweep, not once per name.
+/// NOTE: opt-in (an explicit sweep hotkey), never automatic — focus the search box first.
 #[tauri::command]
 fn type_search(text: String) -> Result<(), String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-        KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_A, VK_CONTROL, VK_DELETE,
+        VIRTUAL_KEY, VK_A, VK_CONTROL, VK_DELETE, VK_V,
     };
     fn vk(code: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
         INPUT {
@@ -1064,37 +1976,44 @@ fn type_search(text: String) -> Result<(), String> {
             },
         }
     }
-    fn unicode(unit: u16, up: bool) -> INPUT {
-        let flags = if up { KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } else { KEYEVENTF_UNICODE };
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: unit, dwFlags: flags, time: 0, dwExtraInfo: 0 },
-            },
+    fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
+        let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent as usize != inputs.len() {
+            return Err(format!(
+                "SendInput delivered {sent}/{} events — input may be blocked (run PoE2 and the overlay at the same privilege level).",
+                inputs.len()
+            ));
         }
+        Ok(())
     }
     let down = KEYBD_EVENT_FLAGS(0);
-    let mut inputs: Vec<INPUT> = Vec::with_capacity(text.len() * 2 + 6);
-    // Clear the field: Ctrl+A (select all) then Delete.
-    inputs.push(vk(VK_CONTROL, down));
-    inputs.push(vk(VK_A, down));
-    inputs.push(vk(VK_A, KEYEVENTF_KEYUP));
-    inputs.push(vk(VK_CONTROL, KEYEVENTF_KEYUP));
-    inputs.push(vk(VK_DELETE, down));
-    inputs.push(vk(VK_DELETE, KEYEVENTF_KEYUP));
-    // Type the text as UTF-16 code units (down+up per unit).
-    for u in text.encode_utf16() {
-        inputs.push(unicode(u, false));
-        inputs.push(unicode(u, true));
+    let up = KEYEVENTF_KEYUP;
+
+    // Empty => clear the field: Ctrl+A (select all) then Delete. Only the diff baseline uses this.
+    if text.is_empty() {
+        return send_inputs(&[
+            vk(VK_CONTROL, down),
+            vk(VK_A, down),
+            vk(VK_A, up),
+            vk(VK_CONTROL, up),
+            vk(VK_DELETE, down),
+            vk(VK_DELETE, up),
+        ]);
     }
-    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-    if sent as usize != inputs.len() {
-        return Err(format!(
-            "SendInput delivered {sent}/{} events — input may be blocked (run PoE2 and the overlay at the same privilege level).",
-            inputs.len()
-        ));
-    }
-    Ok(())
+
+    // Non-empty => stage the name and paste over the selection: Ctrl+A then Ctrl+V, one atomic batch.
+    // The name is left on the clipboard (see doc comment) so the game's Ctrl+V read can never race a
+    // restore. No Delete: the paste replaces the selection directly, so the search never blanks — no flash.
+    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    cb.set_text(&text).map_err(|e| e.to_string())?;
+    send_inputs(&[
+        vk(VK_CONTROL, down),
+        vk(VK_A, down),
+        vk(VK_A, up),
+        vk(VK_V, down),
+        vk(VK_V, up),
+        vk(VK_CONTROL, up),
+    ])
 }
 
 /// Copy the recorded transforms (serialised by the frontend) to the OS clipboard so the
@@ -1243,6 +2162,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             capture_and_detect,
             detect_glow,
+            sweep_glow,
+            capture_sweep_baseline,
+            clear_sweep_baseline,
             type_search,
             save_capture,
             get_cursor,

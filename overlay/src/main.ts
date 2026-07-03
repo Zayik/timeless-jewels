@@ -103,6 +103,9 @@ app.innerHTML = `
     <label id="oracleRow" class="oracle-row" title="Tick if your character is a Druid Oracle with The Unseen Path allocated — only then are the Oracle-only nodes capturable.">
       <input type="checkbox" id="oracleChk" /> Druid Oracle (Unseen Path)
     </label>
+    <label id="debugRow" class="oracle-row" title="Record auto-sweep diagnostics: per-node glow-brightness trajectories + region PNGs to %TEMP%/poe2_sweep_diag/, and console profiling. Leave off for normal use.">
+      <input type="checkbox" id="debugChk" /> Debug capture (auto-sweep)
+    </label>
   </div>
   <svg id="layer"></svg>
   <div id="toast"></div>
@@ -245,7 +248,11 @@ async function clickThroughTick(): Promise<void> {
       clickThrough = wantClickThrough;
       await invoke('set_click_through', { enabled: wantClickThrough });
     }
-    if (tooltipBlocked) showCursorCue(x, y);
+    // Only float the "move off the node" cue while the cursor is actually on a node (the cue's
+    // whole premise). With a locked pose we can tell; during arming there's no pose yet, so we
+    // can't and fall back to showing it whenever the block is set. This also self-clears a stale
+    // block the moment the cursor leaves the node, without waiting for the next calibrate.
+    if (tooltipBlocked && (!lockedPose || cursorOverNode(cur))) showCursorCue(x, y);
     else hideCursorCue();
   } catch {
     /* cursor unavailable this tick — leave the current state */
@@ -351,13 +358,61 @@ let frameH = 0;
 // nodes light up. `sweeping` guards re-entry; pressing the sweep hotkey again sets `cancelSweep`.
 let sweeping = false;
 let cancelSweep = false;
-// After typing a name, wait this long before the FIRST capture, then this much more before a SECOND
-// (always-on) capture, unioning both. PoE2's search highlight fades in/pulses, so an early-only look
-// misses nodes whose halo hasn't peaked. Tuned between the original slow values (300/450) and a
-// too-aggressive single-look pass (280) that dropped late-rendering glows.
-const SWEEP_SETTLE_MS = 330;
-const SWEEP_SETTLE_MS2 = 330;
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+// After typing a name, the native `sweep_glow` command polls the jewel-radius region and unions the
+// glow per node across every frame until the budget elapses (or every node is lit). Measured against
+// real Ctrl+Shift+S captures (Screenshots/ + temp dumps): the search highlight is a BROAD, bright grey
+// glow (min-channel ~70-120, spanning R~4-34px around the node), NOT a thin pulsing ring — two frames a
+// minute apart were pixel-identical, so detection in steady state is rock-solid at any floor 40-55 and
+// the colour-spread test rejects all the coloured art (sunbursts, green ring, keystones).
+//
+// So the limiter is NOT detection — it's how long the GAME takes to render the highlight after we type
+// (its search-filter latency, observed tail ~700-800ms). Early-exit is ASYMMETRIC: a detected glow is
+// positive proof, so once a node lights we poll only CONFIRM_MS longer (to gather any co-matched nodes
+// that render a frame or two apart) and then advance — fast on the ~half of searches that match. The
+// ABSENCE of glow is ambiguous (no-match vs not-rendered-yet), so a search that lit nothing waits the
+// full BUDGET — never early-exits, so no false negatives. To set BUDGET precisely, run one sweep with
+// SWEEP_DEBUG=1 and read the largest `first_lit=…ms` over found nodes, then set BUDGET ~= that + 120ms.
+// START must outlast the *previous* search's fading highlight, or a stale lit node both records as the
+// wrong notable AND falsely trips the confirm-exit early.
+const SWEEP_START_MS = 240; // dwell before the first capture: previous highlight cleared + new one rendered
+const SWEEP_POLL_MS = 16; // cadence between captures (~60fps; each capture is a cheap region BitBlt)
+const SWEEP_BUDGET_MS = 650; // no-match window — must cover the game's highlight-render tail (measure via first_lit, then trim)
+const SWEEP_CONFIRM_MS = 200; // after a node lights, keep polling this long for co-matches, then advance (raise if a multi-match node is clipped; set >= BUDGET to disable early-exit)
+// Detection knobs (passed to sweep_glow → glow_dirs/arc_passes). The sweep runs in DIFFERENCE mode: a
+// baseline of the radius region is captured once with the search cleared, and each node is detected by
+// the halo's ADDED grey brightness vs that baseline. Static blue ring/glyph art cancels, so this is
+// reliable across sockets without per-occlusion tuning. Per-direction lit flags are ACCUMULATED across
+// the poll window (each direction uses its brightest frame), so a halo that only ever appears piecemeal
+// (fade-in, pulse, ring flicker) still registers. Because the ring still hides part of the halo, we
+// accept a PARTIAL arc (MIN_ARC directions) as long as it spans enough angle (MIN_SPREAD) — that rejects
+// a neighbour's one-sided halo bleed, the only dynamic false-positive source.
+const SWEEP_GLOW_FLOOR = 44; // grey-glow brightness floor (was 55 in the proven detect_glow path)
+const SWEEP_ADDED_MARGIN = 35; // a direction counts only where the halo is this much brighter (min-channel) than the baseline
+const SWEEP_MIN_ARC = 3; // of 16 directions — minimum visible halo arc (lower if a heavily-occluded node is still missed)
+const SWEEP_MIN_SPREAD = 135; // degrees the lit arc must span — rejects a one-sided neighbour bleed (raise if a wrong notable is recorded)
+// "peak" detector knobs (window.SWEEP_STRATEGY = 'peak', the default). Diag captures showed the halo
+// arrives FULL (16/16 directions, +150-230 over baseline) within the first poll, then keeps rising — so
+// it fires as soon as the glow is unambiguously PRESENT (bright enough + wide enough arc) held for a
+// short debounce, rather than waiting for a plateau (which missed steadily-ramping ring nodes). Tune
+// from a diag run (Debug capture checkbox → %TEMP%/poe2_sweep_diag/).
+const SWEEP_PEAK_DELTA = 40; // min accumulated added min-channel brightness (over baseline) for the halo to count as present (zero false positives at 40 across a measured sweep; real halos were 150+)
+const SWEEP_PEAK_DEBOUNCE_FRAMES = 2; // consecutive "present" frames before firing — debounce against a fluke, not a plateau wait
+// Detector strategy is read live from the devtools console so it can be A/B-tested without a rebuild:
+// window.SWEEP_STRATEGY = 'peak' | 'arc' | 'arc_adaptive' (default 'peak').
+const sweepStrategy = (): string =>
+  (window as unknown as { SWEEP_STRATEGY?: string }).SWEEP_STRATEGY ?? 'peak';
+// "Debug capture" — driven by the panel checkbox (persisted), with window.SWEEP_DIAG as a console
+// override. ON dumps per-node glow-brightness trajectories + region PNGs (incl. the occlusion baseline)
+// to %TEMP%/poe2_sweep_diag/ AND enables the per-notable console profiling, so one toggle yields the
+// full picture for tuning. See debugChk wiring below.
+const DEBUG_KEY = 'poe2_overlay_debug_capture';
+let debugCapture = localStorage.getItem(DEBUG_KEY) === '1';
+const sweepDiag = (): boolean =>
+  debugCapture || (window as unknown as { SWEEP_DIAG?: boolean }).SWEEP_DIAG === true;
+// Per-notable sweep profiling. Set window.DEBUG_SWEEP = true in the devtools console before a sweep to
+// log each notable's wall time and the invoke timings, plus a min/median/max summary at the end.
+const DEBUG_SWEEP = (): boolean =>
+  debugCapture || (window as unknown as { DEBUG_SWEEP?: boolean }).DEBUG_SWEEP === true;
 // On-screen notable highlight radius as a fraction of the ring radius (both scale
 // with zoom). Tune to taste — larger = the ring hugs further outside the notable.
 const NODE_RADIUS_FRAC = 0.045;
@@ -721,11 +776,12 @@ const TOOLTIP_X_TOL = 60; // CSS px: lines sharing a left margin within this are
 const TOOLTIP_GAP_MIN = 12; // CSS px: min vertical gap between stacked lines (reject same-line splits)
 const TOOLTIP_GAP_MAX = 90; // CSS px: max gap (PoE2 tooltip line pitch ~52px at 1440p, more at 4K)
 
-// True if the captured frame shows a node tooltip. Drops our own panel text (linesOutsidePanel)
-// and the always-present tree UI — the top-centre "Passive Skills" title and the top-right
-// stats/search column — then looks for a left-aligned vertical stack of >= TOOLTIP_MIN_LINES lines
-// in the top-left, which on the tree screen only a node tooltip produces. Fails open (returns
-// false) if OCR is unavailable, so a missing language pack never blocks capturing.
+// True if the captured frame shows a node tooltip. Drops our own panel text (linesOutsidePanel),
+// then looks for a left-aligned vertical stack of >= TOOLTIP_MIN_LINES lines anchored in the screen's
+// TOP-LEFT CORNER — where, on the tree screen, only a passive's tooltip appears. Confining the search
+// to that corner is what keeps the inventory, the title/stats/search column, and centred item tooltips
+// from being mistaken for one. Fails open (returns false) if OCR is unavailable, so a missing language
+// pack never blocks capturing.
 async function tooltipPresent(): Promise<boolean> {
   let lines: OcrLine[];
   try {
@@ -736,20 +792,22 @@ async function tooltipPresent(): Promise<boolean> {
   const dpr = window.devicePixelRatio || 1;
   const W = window.innerWidth;
   const H = window.innerHeight;
+  // A PoE2 passive tooltip is anchored to the screen's TOP-LEFT CORNER, with its body lines hard
+  // against the left edge (verified on a real capture — Screenshots/Screenshot-capture-failure.png:
+  // the "Ravenous Mind" stat lines sit at x0 ≈ 6% of width, y ≈ 10% of height). Everything else with
+  // stacked text lives mid-screen or on the right — the open inventory, the skill-points/search
+  // column, and a CENTRED item tooltip (e.g. an Undying Hate jewel hovered in the inventory, whose
+  // tooltip flips left to mid-screen). Restricting candidates to the far-left strip excludes them all.
   const cand = linesOutsidePanel(lines, dpr)
-    .map((l) => ({ x0: l.x0 / dpr, cx: l.cx / dpr, y: l.cy / dpr }))
-    .filter((p) => {
-      if (p.y > H * 0.6) return false; // a node tooltip anchors top-left, never the lower screen
-      const inTitle = p.y < H * 0.08 && p.cx > W * 0.4 && p.cx < W * 0.6; // "Passive Skills"
-      const inStats = p.cx > W * 0.62 && p.y < H * 0.34; // skill points / weapon sets / search
-      return !inTitle && !inStats;
-    })
+    .map((l) => ({ x0: l.x0 / dpr, y: l.cy / dpr }))
+    .filter((p) => p.x0 < W * 0.18 && p.y < H * 0.6)
     .sort((a, b) => a.y - b.y);
   // Look for a left-aligned vertical stack. From each line, FOLLOW the chain downward to the next
   // line that shares its left margin and is one plausible line-pitch below — skipping interleaved
   // noise (stray OCR fragments, a node label at the same y) rather than letting it break the run,
   // which an adjacent-only scan does. A stack of >= TOOLTIP_MIN_LINES is a tooltip.
   for (let i = 0; i < cand.length; i++) {
+    if (cand[i].y > H * 0.22) continue; // a real tooltip's first line is in the top band; ignore lower seeds
     const left = cand[i].x0;
     let count = 1;
     let prevY = cand[i].y;
@@ -886,6 +944,19 @@ function renderLocked(cursorPhysical?: { x: number; y: number }): ProjectedNode 
   return hover;
 }
 
+// True if the OS cursor (physical px) is resting on a capturable node of the locked socket — the
+// only situation in which a passive's in-game tooltip can actually be open. Used to gate the
+// "move off the node" tooltip block/cue so an OCR false positive (some other stacked text on
+// screen — the inventory, a stat panel) can't raise it while the cursor is nowhere near a node.
+// Returns false when there's no locked pose, since without one we can't place the nodes to judge.
+function cursorOverNode(cursorPhysical: { x: number; y: number }): boolean {
+  if (!lockedPose) return false;
+  const dpr = window.devicePixelRatio || 1;
+  const ring = { ...lockedPose, support: 0, frame_w: 0, frame_h: 0 };
+  const projected = projectNotables(ring, socket(), data.rTree, dpr).filter((p) => reachable(p.notable));
+  return nearestNode(projected, cursorPhysical, dpr, (lockedPose.r / dpr) * 0.14) !== null;
+}
+
 // Run an action that needs a CLEAN screen capture (only the game, no overlay markers). The xcap
 // capture grabs the composited desktop, which includes THIS overlay window — so its own ring/node
 // drawings would sit on top of the game's nodes and hide the white search-highlight we're reading
@@ -938,7 +1009,20 @@ async function calibrate(): Promise<void> {
   // socket detection (it would lock the wrong socket). When one is up we keep a STABLE warning + a
   // cursor-following cue and retry, never flipping the panel back to "Detecting…" — so the message
   // doesn't flash between the two states across the re-detect loop.
-  if (await tooltipPresent()) {
+  // A node tooltip can only be open while the cursor rests on a node, so only run the (OCR) tooltip
+  // gate when it plausibly could — i.e. the cursor is over a node. With a locked pose we check
+  // that and skip the gate otherwise, which stops the inventory / a stat panel / any other stacked
+  // text from being mistaken for a node tooltip. During arming there's no pose yet, so we can't
+  // tell and keep the OCR-only gate (being careful matters most on the first detect).
+  let mayHaveTooltip = true;
+  if (lockedPose) {
+    try {
+      mayHaveTooltip = cursorOverNode((await invoke('get_cursor')) as { x: number; y: number });
+    } catch {
+      /* cursor unavailable — fall back to the OCR gate rather than skip it */
+    }
+  }
+  if (mayHaveTooltip && (await tooltipPresent())) {
     tooltipBlocked = true;
     setText(detectEl, 'A tooltip is covering the tree — move the cursor off the node so I can detect the socket.', 'warn');
     setText(
@@ -1456,39 +1540,65 @@ async function autoSweep(): Promise<void> {
   cancelSweep = false;
   layer.style.visibility = 'hidden'; // hide our markers for the whole sweep so they never pollute a capture
   const sweptSkills = new Set<number>();
+  const debug = DEBUG_SWEEP();
+  const perNotableMs: number[] = [];
   try {
+    // Difference detection: clear the search and grab a clean baseline of the radius region. Every
+    // sweep_glow call subtracts it, so the static blue ring/glyph art cancels and only the halo a search
+    // ADDS shows up — which is what makes edge nodes the ring occludes detectable, reliably per socket.
+    try {
+      await invoke('type_search', { text: '' });
+      await new Promise<void>((r) => setTimeout(r, SWEEP_START_MS));
+      await invoke('capture_sweep_baseline', { positions, iconR });
+    } catch (e) {
+      // Non-fatal: sweep_glow falls back to plain coverage detection when no baseline is set.
+      setText(statusEl, `Auto-sweep: baseline capture failed (${e}); using fallback detection.`, 'warn');
+    }
     for (let k = 0; k < vocabList.length; k++) {
       if (cancelSweep || !active) break;
-      // Every reachable node already has a transform — the remaining vocab can't match anything,
-      // so stop early instead of typing out the dead tail of names.
-      if (sweptSkills.size >= projected.length) break;
+      // Stop as soon as every reachable node is accounted for — found this sweep, already recorded, or
+      // skipped (desecrated). The old check (sweptSkills.size >= projected.length) never counted
+      // skipped/already-covered nodes, so a single desecrated node made the sweep type out the whole
+      // dead tail of the vocab. `isCovered` flips true synchronously in commitSweepResult.
+      if (projected.every((p) => sweptSkills.has(p.notable.skill) || isCovered(p.notable))) break;
       const v = vocabList[k];
       setText(statusEl, `Sweeping ${k + 1}/${vocabList.length}: "${v.name}"`, 'muted');
+      const tStart = performance.now();
       try {
         await invoke('type_search', { text: v.name });
       } catch (e) {
         setText(statusEl, `Auto-sweep stopped — typing failed: ${e}`, 'warn');
         break;
       }
-      await sleep(SWEEP_SETTLE_MS);
+      const tTyped = performance.now();
+      // One adaptive native poll: captures the jewel-radius region across SWEEP_BUDGET_MS, unions the
+      // glow per node across frames, and early-exits once a NEW node is confirmed. Already-recorded nodes
+      // are passed as `skip` so their still-fading highlight from a prior search can't trip the early exit
+      // before this search's real target renders.
+      const skip = projected.map((p) => sweptSkills.has(p.notable.skill));
       let glow: boolean[];
       try {
-        glow = (await invoke('detect_glow', { positions, iconR })) as boolean[];
+        glow = (await invoke('sweep_glow', {
+          positions,
+          iconR,
+          startMs: SWEEP_START_MS,
+          pollMs: SWEEP_POLL_MS,
+          budgetMs: SWEEP_BUDGET_MS,
+          confirmMs: SWEEP_CONFIRM_MS,
+          glowFloor: SWEEP_GLOW_FLOOR,
+          addedMargin: SWEEP_ADDED_MARGIN,
+          minArc: SWEEP_MIN_ARC,
+          minSpreadDeg: SWEEP_MIN_SPREAD,
+          skip,
+          strategy: sweepStrategy(),
+          diag: sweepDiag(),
+          peakDelta: SWEEP_PEAK_DELTA,
+          debounceFrames: SWEEP_PEAK_DEBOUNCE_FRAMES,
+          label: v.name
+        })) as boolean[];
       } catch (e) {
         setText(statusEl, `Auto-sweep capture error: ${e}`, 'warn');
         break;
-      }
-      // Always take a second look after the highlight has had time to fully render; union so a slow
-      // fade-in is still caught (a node may not be lit at the first capture). Skipping this when the
-      // first look saw nothing was too aggressive — productive names whose glow renders late dropped.
-      if (!cancelSweep && active) {
-        await sleep(SWEEP_SETTLE_MS2);
-        try {
-          const glow2 = (await invoke('detect_glow', { positions, iconR })) as boolean[];
-          for (let i = 0; i < glow.length; i++) glow[i] = glow[i] || glow2[i];
-        } catch {
-          /* keep the first pass */
-        }
       }
       for (let i = 0; i < projected.length; i++) {
         if (glow[i] && !sweptSkills.has(projected[i].notable.skill)) {
@@ -1497,6 +1607,24 @@ async function autoSweep(): Promise<void> {
         }
       }
       updateProgress(); // climb the existing "X/Y done" counter live as nodes are found
+      if (debug) {
+        const total = performance.now() - tStart;
+        perNotableMs.push(total);
+        // eslint-disable-next-line no-console
+        console.log(
+          `[sweep] ${k + 1}/${vocabList.length} "${v.name}" total=${total.toFixed(0)}ms ` +
+            `type=${(tTyped - tStart).toFixed(0)}ms sweep=${(performance.now() - tTyped).toFixed(0)}ms`
+        );
+      }
+    }
+    if (debug && perNotableMs.length) {
+      const sorted = [...perNotableMs].sort((a, b) => a - b);
+      const med = sorted[Math.floor(sorted.length / 2)];
+      // eslint-disable-next-line no-console
+      console.log(
+        `[sweep] ${perNotableMs.length} notables — min=${sorted[0].toFixed(0)}ms ` +
+          `median=${med.toFixed(0)}ms max=${sorted[sorted.length - 1].toFixed(0)}ms`
+      );
     }
     // Clear the search field so the tree returns to normal.
     try {
@@ -1522,6 +1650,12 @@ async function autoSweep(): Promise<void> {
       );
     }
   } finally {
+    // Drop the difference baseline so a later single-shot detect or re-sweep never diffs a stale frame.
+    try {
+      await invoke('clear_sweep_baseline');
+    } catch {
+      /* best-effort */
+    }
     sweeping = false;
     layer.style.visibility = 'visible';
     renderLocked();
@@ -1545,6 +1679,18 @@ oracleChk.addEventListener('change', () => {
   resetTargetToFirstUnrecorded();
   if (active && lockedPose) renderLocked();
   else updateProgress();
+});
+
+// "Debug capture": one toggle that turns on the full auto-sweep diagnostics — the native recorder
+// (brightness trajectories + region/baseline PNGs to %TEMP%/poe2_sweep_diag/) and the console
+// profiling. Persisted so a diagnostic session survives a restart; mirrors the oracle-row plumbing.
+const debugChk = document.getElementById('debugChk') as HTMLInputElement;
+const debugRow = document.getElementById('debugRow')!;
+debugChk.checked = debugCapture;
+debugRow.addEventListener('mousedown', (e) => e.stopPropagation());
+debugChk.addEventListener('change', () => {
+  debugCapture = debugChk.checked;
+  localStorage.setItem(DEBUG_KEY, debugCapture ? '1' : '0');
 });
 
 setText(detectEl, IDLE_PROMPT, 'muted');

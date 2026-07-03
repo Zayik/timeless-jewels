@@ -26,6 +26,9 @@ arboard = "3"
 # POST recorded observations to the Cloudflare Worker write endpoint. From Rust (not the
 # webview) because the overlay's CSP blocks cross-origin fetch; rustls avoids OpenSSL.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# Encode the auto-sweep diagnostic region dumps to PNG (SWEEP diag mode only) so the real glow
+# ramp can be eyeballed. PNG-only keeps the build light; xcap already pulls image in transitively.
+image = { version = "0.25", default-features = false, features = ["png"] }
 # On-device OCR of the transformed-notable tooltip via Windows.Media.Ocr — built into
 # Windows, so no bundled OCR binaries or trained-data files.
 [target.'cfg(windows)'.dependencies.windows]
@@ -38,6 +41,9 @@ features = [
   "Media_Ocr",
   "Storage_Streams",
   "Win32_System_WinRT",
+  # GDI BitBlt screen capture of just the jewel-radius region (detect_glow), instead of grabbing the
+  # whole monitor — mirrors what xcap does internally (Monitor::capture_image is a full-screen BitBlt).
+  "Win32_Graphics_Gdi",
   # GetClipboardSequenceNumber — detects a deliberate Ctrl+C even when the copied text is
   # byte-identical to what was already on the clipboard (a raw text diff would miss that).
   "Win32_System_DataExchange",

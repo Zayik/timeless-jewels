@@ -131,6 +131,30 @@ pub fn detect_white(buf: &[u8], width: u32, height: u32) -> Option<Circle> {
 fn detect_masked(buf: &[u8], width: u32, height: u32, mask: impl Fn(i32, i32, i32) -> bool) -> Option<Circle> {
     let w = width as usize;
     let h = height as usize;
+    // DENSITY PRE-PASS. Bucket the masked pixels into a coarse cell grid and find the cells that are
+    // mostly filled by the mask. The jewel ring is a THIN stroke, so it fills only a small fraction of
+    // any cell it crosses; a solid same-coloured UI item (an Undying Hate jewel sitting in the open
+    // inventory, the life/mana orbs) fills most of a cell. Without dropping those dense cells, a screen
+    // full of like-coloured items gives RANSAC enough scattered co-circular points to fit a large bogus
+    // circle through the clutter and the real ring is lost (observed: inventory full of jewels →
+    // r=702 centre in the panel instead of the real r≈257 ring). Measured on a real frame: ring-stroke
+    // cells sit below ~20% fill while solid jewels reach ~80–100%, so a 35% cutoff cleanly splits them.
+    const CELL: usize = 24;
+    const DENSITY_FRAC: f64 = 0.35;
+    let (gw, gh) = (w.div_ceil(CELL), h.div_ceil(CELL));
+    let mut cell = vec![0u32; gw * gh];
+    for y in 0..h {
+        let row = y * w * 4;
+        for x in 0..w {
+            let i = row + x * 4;
+            if mask(buf[i] as i32, buf[i + 1] as i32, buf[i + 2] as i32) {
+                cell[(y / CELL) * gw + (x / CELL)] += 1;
+            }
+        }
+    }
+    let dense_thr = (CELL * CELL) as f64 * DENSITY_FRAC;
+    let is_dense = |x: usize, y: usize| cell[(y / CELL) * gw + (x / CELL)] as f64 > dense_thr;
+
     // Subsample by 2 for speed; the fit is over-determined so half the pixels is plenty.
     let mut pts: Vec<(f64, f64)> = Vec::new();
     let step = 2usize;
@@ -143,7 +167,7 @@ fn detect_masked(buf: &[u8], width: u32, height: u32, mask: impl Fn(i32, i32, i3
             let r = buf[i] as i32;
             let g = buf[i + 1] as i32;
             let b = buf[i + 2] as i32;
-            if mask(r, g, b) {
+            if mask(r, g, b) && !is_dense(x, y) {
                 pts.push((x as f64, y as f64));
             }
             x += step;
