@@ -61,29 +61,26 @@ const resolveVocabIds = (stats: StatConfig[]): string[] => {
   return [...set];
 };
 
-// ── scoring (mirrors sync_worker.ts grouping/trimming so the UI matches PoE1) ──────
+// ── scoring (groups like PoE1, but keeps every group — see finalize) ───────────────
 
-/** Apply the PoE1 max-length trim and flatten to `raw`. Mutates/consumes `grouped`. */
+/**
+ * Sort each match-count group by weight and flatten to `raw`. Mutates/consumes `grouped`.
+ *
+ * Deliberately NOT the PoE1 trim: PoE1 brute-forces every seed, so it culled groups far
+ * below the best match count as noise control (a group 3+ below the max was deleted
+ * outright). Applied to PoE2's small recorded dataset that cull made multi-notable
+ * searches look AND-gated — seeds matching only SOME of the selected notables landed in
+ * low groups and were silently dropped, as if every notable were required. PoE2 keeps
+ * every group: a seed is a valid result with any number of matches, the tally (weight)
+ * is the ranking, and the only filters are the explicit ones (per-stat Min, Min Total
+ * Weight). Each group is still capped for display sanity.
+ */
 const finalize = (grouped: { [key: number]: SearchWithSeed[] }): SearchResults => {
-  const maxLen = Math.max(0, ...Object.keys(grouped).map((x) => parseInt(x) || 0));
+  const PER_GROUP_LIMIT = 100;
   for (const lenStr of Object.keys(grouped)) {
     const nLen = parseInt(lenStr);
     grouped[nLen].sort((a, b) => b.weight - a.weight);
-
-    let limit = 100;
-    if (maxLen - nLen >= 3) {
-      limit = 0;
-    } else if (maxLen - nLen === 2) {
-      limit = 5;
-    } else if (maxLen - nLen === 1) {
-      limit = 20;
-    }
-
-    if (limit === 0) {
-      delete grouped[nLen];
-    } else {
-      grouped[nLen] = grouped[nLen].slice(0, limit);
-    }
+    grouped[nLen] = grouped[nLen].slice(0, PER_GROUP_LIMIT);
   }
 
   return {

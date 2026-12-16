@@ -99,6 +99,7 @@ app.innerHTML = `
     <div id="hint" class="muted">
       <div>Hover a node to auto-record it · click the search box, then <b>Ctrl+Shift+A</b> to auto-sweep</div>
       <div><b>Ctrl+Shift+R</b> recalibrate · <b>Ctrl+Shift+[ ]</b> fix socket · <b>Ctrl+Shift+D</b> skip desecrated</div>
+      <div>Redo a socket: copy the jewel, then <b>Ctrl+Shift+C</b> — clears your captures here and restarts</div>
     </div>
     <label id="oracleRow" class="oracle-row" title="Tick if your character is a Druid Oracle with The Unseen Path allocated — only then are the Oracle-only nodes capturable.">
       <input type="checkbox" id="oracleChk" /> Druid Oracle (Unseen Path)
@@ -338,6 +339,13 @@ let active = false; // recording in progress (seed locked, hover auto-records)
 let arming = false;
 let armSeq = 0; // clipboard sequence number snapshotted when arming began
 let armTimer: number | undefined; // poll that watches for the deliberate copy
+// A jewel force-read by Ctrl+Shift+C, waiting for the socket pose to lock so it can bind.
+// Set instead of waiting for a clipboard change: the arming loop binds it on its next tick
+// once detection succeeds (armTick checks it before the clipboard-sequence logic).
+let pendingJewel: JewelInfo | null = null;
+// True while a Ctrl+Shift+C force-restart is in flight: once the socket is known, MY existing
+// captures for it are cleared so recording starts fresh instead of bailing "Already captured".
+let forceRecapture = false;
 let redetectTimer: number | undefined; // retries socket detection while arming until it locks
 let hoverTimer: number | undefined;
 let rendering = false; // re-entrancy guard for the cursor-poll render
@@ -422,6 +430,13 @@ interface JewelInfo {
   conqueror: string;
 }
 let jewelInfo: JewelInfo | null = null; // parsed from the jewel's Ctrl+C item text
+
+// Valid inclusive seed ranges per PoE2 jewel (poe2wiki). Used to reject an obviously-wrong seed
+// during a force-correct, so the override can't just re-introduce an out-of-range value.
+const SEED_RANGES: Record<string, [number, number]> = {
+  'Heroic Tragedy': [100, 8000],
+  'Undying Hate': [79, 30977]
+};
 let targetIdx = 0;
 const socket = (): Socket => socketList[socketIdx];
 
@@ -1198,6 +1213,8 @@ async function beginArming(): Promise<void> {
   arming = true;
   // Fresh detection: forget any previous jewel/socket so calibrate detects the ring (either
   // colour) on the clean screen and auto-identifies the socket.
+  pendingJewel = null; // a force-read from a previous session must not bind into this one
+  forceRecapture = false;
   jewelInfo = null;
   manualOverride = false;
   socketChosen = false;
@@ -1226,6 +1243,22 @@ async function armTick(): Promise<void> {
     scheduleRedetect();
     return;
   }
+  // A force-read jewel (Ctrl+Shift+C) is waiting — bind it now that the socket is locked. Checked
+  // before the clipboard-sequence logic so the deliberate force-read always wins over a stray copy.
+  // A force-restart clears MY captures for this socket first, so startActiveRecording can't bail
+  // with "Already captured by you" — the whole point is re-recording over bad rows.
+  if (pendingJewel) {
+    const info = pendingJewel;
+    pendingJewel = null;
+    bindJewel(info);
+    if (forceRecapture) {
+      forceRecapture = false;
+      const cleared = clearMyCapturesHere();
+      if (cleared) setText(statusEl, `Force restart: cleared ${cleared} of your captures — re-sweep to re-record.`, 'ok');
+    }
+    startActiveRecording();
+    return;
+  }
   let seq: number;
   try {
     seq = (await invoke('clipboard_seq')) as number;
@@ -1245,6 +1278,8 @@ async function armTick(): Promise<void> {
 
 function cancelArming(message: string): void {
   arming = false;
+  pendingJewel = null;
+  forceRecapture = false;
   if (armTimer) window.clearInterval(armTimer);
   armTimer = undefined;
   clearRedetect();
@@ -1309,6 +1344,7 @@ listen('toggle-run', () => {
 listen('recalibrate', () => {
   if (active || arming) void calibrate();
 });
+listen('refresh-jewel', () => void forceRefreshJewel());
 listen<number>('socket-cycle', (e) => {
   if (!active) return;
   manualOverride = true;
@@ -1419,6 +1455,102 @@ function bindJewel(info: JewelInfo): void {
   updateProgress();
   // Pull what the community already has for this seed (verified nodes get skipped).
   void loadConsensus(info.jewel, info.seed);
+}
+
+// --- force-restart capture (Ctrl+Shift+C) ---
+// The redo button: reads the jewel on the clipboard NOW, binds it, CLEARS my local captures for the
+// socket, and starts recording fresh — so a re-sweep re-records every node and upserts over this
+// client's previous (possibly wrong) DB rows. This is deliberately different from the plain arming
+// flow (Ctrl+Shift+X → Ctrl+C), which refuses to redo a socket you've fully captured. Works from ANY
+// state:
+//   · recording → rebind, clear this socket's captures, keep recording.
+//   · idle      → enter the arming flow with the jewel pre-read (pendingJewel); the arming loop does
+//                 the socket detect — including its hovered-jewel "move off" retry, since the cursor is
+//                 usually still on the jewel right after the Ctrl+C — then clears + starts recording.
+//   · arming    → same: the pre-read jewel replaces the wait for a clipboard change.
+// The seed's validity is surfaced (range warning) but never blocks — the read is what's on the jewel.
+async function forceRefreshJewel(): Promise<void> {
+  const info = (await invoke('read_jewel').catch(() => null)) as JewelInfo | null;
+  if (!info) {
+    setText(detectEl, 'Force refresh: copy the jewel in-game (Ctrl+C) first, then press Ctrl+Shift+C.', 'warn');
+    return;
+  }
+  const range = SEED_RANGES[info.jewel];
+  const oor =
+    range && (info.seed < range[0] || info.seed > range[1])
+      ? ` — ⚠ outside ${range[0]}–${range[1]}, check the seed`
+      : '';
+  if (active) {
+    // Mid-recording: FORCE RESTART — clear my captures for this socket so every node is a target
+    // again. Clear under the old seed BEFORE re-keying: migrateSeedRecords marks what it moves as
+    // unsynced and flushes, so re-keying first would resubmit the very captures being redone.
+    // Other sockets' records still move to the corrected seed. Then clear under the new seed too,
+    // in case this socket already had captures recorded under it.
+    let cleared = clearMyCapturesHere();
+    if (jewelInfo) migrateSeedRecords(jewelInfo.seed, info.seed);
+    bindJewel(info);
+    cleared += clearMyCapturesHere();
+    if (lockedPose) renderLocked();
+    setText(
+      statusEl,
+      `Force restart: ${info.jewel}, seed ${info.seed}${oor} — cleared ${cleared} capture(s); re-sweep to re-record.`,
+      oor ? 'warn' : 'ok'
+    );
+    return;
+  }
+  // Idle or arming: hand the jewel to the arming loop, which owns socket detection (calibrate only
+  // runs while arming/active) and binds pendingJewel on its first tick after the pose locks. The
+  // forceRecapture flag makes that bind clear my captures for the socket before recording starts.
+  if (!arming) await beginArming(); // clears pendingJewel + forceRecapture, so set them after
+  pendingJewel = info;
+  forceRecapture = true;
+  setText(statusEl, `Jewel read: ${info.jewel}, seed ${info.seed}${oor} — force restart once the socket locks.`, oor ? 'warn' : 'ok');
+}
+
+// Force-restart support: forget MY local captures (records + desecrated skips) for the current
+// socket under the active seed, so every node becomes a target again and the "Already captured by
+// you" completion check can't bail. The DB rows are NOT deleted — re-recording upserts over this
+// client's previous votes (unique on jewel/seed/node/client), which is exactly how bad rows get
+// fixed. Returns how many records were cleared.
+function clearMyCapturesHere(): number {
+  if (!jewelInfo || !socketChosen) return 0;
+  let cleared = 0;
+  for (const n of socket().notables) {
+    const key = recordKey(jewelInfo.seed, n.skill);
+    if (recorded.delete(key)) cleared++;
+    skipped.delete(key); // desecrated marks reset too — a force restart re-verifies everything
+  }
+  saveRecords();
+  saveSkipped();
+  resetTargetToFirstUnrecorded();
+  updateProgress();
+  return cleared;
+}
+
+// Re-key every record/skip made under `oldSeed` to `newSeed`, un-failing records so they resubmit under
+// the corrected seed. Returns how many records moved (0 when the seed is unchanged). Persists on change.
+function migrateSeedRecords(oldSeed: number, newSeed: number): number {
+  if (oldSeed === newSeed) return 0;
+  let moved = 0;
+  for (const [key, rec] of [...recorded.entries()]) {
+    if (rec.seed !== oldSeed) continue;
+    recorded.delete(key);
+    rec.seed = newSeed;
+    rec.synced = false; // resubmit under the corrected seed
+    rec.failed = false; // clear the out-of-range quarantine so it retries
+    recorded.set(recordKey(newSeed, rec.baseSkill), rec);
+    moved++;
+  }
+  for (const key of [...skipped]) {
+    const [s, skill] = key.split(':');
+    if (Number(s) !== oldSeed) continue;
+    skipped.delete(key);
+    skipped.add(recordKey(newSeed, Number(skill)));
+  }
+  saveRecords();
+  saveSkipped();
+  if (moved) void flushSync();
+  return moved;
 }
 
 // Debug: Ctrl+Shift+S dumps a screen capture for mask tuning. The overlay is hidden during the

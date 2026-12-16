@@ -32,9 +32,23 @@ export async function getReference(jewelId: string): Promise<Poe2Reference> {
   return getJson<Poe2Reference>(`/api/poe2/reference?jewel=${encodeURIComponent(jewelId)}`);
 }
 
-/** Recorded consensus transforms for a (jewel, seed). Empty when nothing is recorded yet. */
+// (jewel, seed) pairs already looked up in this tab. See getConsensus.
+const consensusSeen = new Set<string>();
+
+/**
+ * Recorded consensus transforms for a (jewel, seed). Empty when nothing is recorded yet.
+ *
+ * The first lookup of a pair uses the Worker's 60s edge cache, so ordinary browsing stays
+ * cheap and doesn't wake Neon. Looking the same pair up again in this tab adds a `t` param,
+ * which busts the edge and browser caches (cache key = full URL): that is what a contributor
+ * does after flipping from the overlay to verify what they just recorded.
+ */
 export async function getConsensus(jewelId: string, seed: number): Promise<ConsensusResult> {
-  return getJson<ConsensusResult>(`/api/poe2/consensus?jewel=${encodeURIComponent(jewelId)}&seed=${seed}`);
+  const key = `${jewelId}|${seed}`;
+  const fresh = consensusSeen.has(key);
+  consensusSeen.add(key);
+  const bust = fresh ? `&t=${Date.now()}` : '';
+  return getJson<ConsensusResult>(`/api/poe2/consensus?jewel=${encodeURIComponent(jewelId)}&seed=${seed}${bust}`);
 }
 
 /**
