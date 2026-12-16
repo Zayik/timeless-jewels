@@ -40,6 +40,33 @@ export const tradeStatNames: { [key: number]: { [key: string]: string } } = {
   }
 };
 
+// PoE2 timeless jewels filter on an explicit per-variant seed stat (the seed is the
+// stat's value), sourced from the PoE2 trade API (/api/trade2/data/stats). Keyed by
+// the PoE2 jewel id (1 = Heroic Tragedy, 2 = Undying Hate). These ids are PoE2's own
+// and collide with PoE1's, so they live in a separate, game-selected map.
+export const poe2TradeStatNames: { [key: number]: { [key: string]: string } } = {
+  1: {
+    Vorana: 'explicit.stat_3418580811|21',
+    Medved: 'explicit.stat_3418580811|22',
+    Olroth: 'explicit.stat_3418580811|23'
+  },
+  2: {
+    Amanamu: 'explicit.stat_3418580811|24',
+    Kulemak: 'explicit.stat_3418580811|25',
+    Kurgal: 'explicit.stat_3418580811|26',
+    Tecrod: 'explicit.stat_3418580811|27',
+    Ulaman: 'explicit.stat_3418580811|28'
+  }
+};
+
+// Trade is game-aware: the PoE2 route sets this so the query + site target PoE2.
+let activeTradeGame: 'poe1' | 'poe2' = 'poe1';
+export const setTradeGame = (game: 'poe1' | 'poe2'): void => {
+  activeTradeGame = game;
+};
+const activeStatNames = (): { [key: number]: { [key: string]: string } } =>
+  activeTradeGame === 'poe2' ? poe2TradeStatNames : tradeStatNames;
+
 const platformRealms: { [key: string]: string } = {
   PC: '',
   Xbox: 'xbox',
@@ -56,6 +83,13 @@ const chunk = <T>(items: T[], size: number): T[][] => {
   }
   return chunks;
 };
+
+/**
+ * PoE1 passes `null` (or the 'Any' option value) and the PoE2 page passes '' for
+ * "any conqueror"; all three mean the same thing to the query builders.
+ */
+export const isAnyConqueror = (conqueror: string | null): boolean =>
+  conqueror === null || conqueror === '' || conqueror === 'Any';
 
 interface TradeFilter {
   id: string;
@@ -76,11 +110,11 @@ interface TradeStatGroup {
  * one filter per conqueror per seed, so capacity drops by the conqueror count.
  */
 export const seedsPerQuery = (jewel: number, conqueror: string | null): number => {
-  if (conqueror !== null) {
+  if (!isAnyConqueror(conqueror)) {
     return max_filter_length * max_filters;
   }
 
-  const conquerors = Object.keys(tradeStatNames[jewel] ?? {});
+  const conquerors = Object.keys(activeStatNames()[jewel] ?? {});
   return Math.floor(max_filter_length / conquerors.length) * max_filters;
 };
 
@@ -103,17 +137,20 @@ export const constructQuery = <T extends SeedRef>(
   if (result.length === 0) {
     throw new Error('constructQuery: result must not be empty');
   }
-  const conquerors = Object.keys(tradeStatNames[jewel] ?? {});
+  const statNames = activeStatNames();
+  const conquerors = Object.keys(statNames[jewel] ?? {});
   if (conquerors.length === 0) {
     throw new Error(`constructQuery: unknown jewel type ${jewel}`);
   }
-  if (conqueror !== null && !conquerors.includes(conqueror)) {
+  // `null`, '' (PoE2 "Any conqueror") and 'Any' all mean "any variant" — see isAnyConqueror.
+  const anyConqueror = isAnyConqueror(conqueror);
+  if (!anyConqueror && !conquerors.includes(conqueror as string)) {
     throw new Error(`constructQuery: unknown conqueror "${conqueror}" for jewel ${jewel}`);
   }
 
   const final_query: TradeStatGroup[] = [];
 
-  if (conqueror === null) {
+  if (anyConqueror) {
     // Any conqueror: every stat group ORs each of its seeds across all of the
     // jewel's conqueror stat IDs. A seed's variants must stay together in one
     // group — trade ANDs separate groups, so splitting them would ask for a
@@ -126,7 +163,7 @@ export const constructQuery = <T extends SeedRef>(
         value: { min: 1 },
         filters: batch.flatMap((r) =>
           conquerors.map((conq) => ({
-            id: tradeStatNames[jewel][conq],
+            id: statNames[jewel][conq],
             value: { min: r.seed, max: r.seed }
           }))
         ),
@@ -139,7 +176,7 @@ export const constructQuery = <T extends SeedRef>(
       value: { min: 1 },
       disabled: false,
       filters: conquerors.map((conq) => ({
-        id: tradeStatNames[jewel][conq],
+        id: statNames[jewel][conq],
         value: { min: result[0].seed, max: result[0].seed },
         disabled: conq != conqueror
       }))
@@ -153,7 +190,7 @@ export const constructQuery = <T extends SeedRef>(
         type: 'count',
         value: { min: 1 },
         filters: result.map((r) => ({
-          id: tradeStatNames[jewel][conq],
+          id: statNames[jewel][conq],
           value: { min: r.seed, max: r.seed }
         })),
         disabled: conq != conqueror
@@ -163,7 +200,7 @@ export const constructQuery = <T extends SeedRef>(
     // Selected-conqueror deep-dive: too many matches to compare against
     // other conquerors meaningfully, so chunk the selected conqueror's seeds
     // across all 4 stat groups. First group enabled, rest toggleable.
-    const selectedId = tradeStatNames[jewel][conqueror];
+    const selectedId = statNames[jewel][conqueror as string];
     for (let i = 0; i < max_filters; i++) {
       final_query.push({
         type: 'count',
@@ -214,6 +251,12 @@ export const tradeUrl = (platform: string, league: string): string => {
 
   if (!league || typeof league !== 'string') {
     league = 'Standard';
+  }
+
+  if (activeTradeGame === 'poe2') {
+    // PoE2 trade site — the realm segment is always 'poe2' (console PoE2 trade is not
+    // distinguished here yet, so platform is ignored for PoE2).
+    return `https://www.pathofexile.com/trade2/search/poe2/${encodeURIComponent(league)}`;
   }
 
   const realm = platformRealms[platform] ?? platform.toLowerCase();

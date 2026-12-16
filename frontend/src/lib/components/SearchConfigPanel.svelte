@@ -112,10 +112,12 @@
     setSplit(split);
   });
 
-  // "Any" (see +page.svelte) stands for every conqueror of the jewel.
+  // "Any" (PoE1, see +page.svelte) and '' (the PoE2 "Any conqueror" option) both stand
+  // for every conqueror of the jewel. Anything else must be a real variant of the jewel.
   const validConqueror = $derived(
-    selectedConqueror &&
+    !!selectedConqueror &&
       (selectedConqueror.value === 'Any' ||
+        selectedConqueror.value === '' ||
         Object.keys(data.TimelessJewelConquerors[selectedJewel.value]).indexOf(selectedConqueror.value) >= 0)
   );
 

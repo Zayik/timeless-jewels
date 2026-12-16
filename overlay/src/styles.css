@@ -1,0 +1,375 @@
+/* The window itself is transparent (tauri.conf.json). Keep the document background
+   clear so only the panel + highlights paint over the game. */
+:root {
+  --accent: #ffcc44;
+  --good: #6fe06f;
+  --warn: #ff8a5b;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  color: #eee;
+  user-select: none;
+}
+
+/* Control panel: the only opaque, interactive element. */
+#panel {
+  position: fixed;
+  top: 16px;
+  left: 16px;
+  width: 320px;
+  padding: 14px 16px;
+  background: rgba(18, 18, 22, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+  z-index: 10;
+  /* Draggable: the window is click-through except while the cursor is over this panel (the
+     frontend toggles OS click-through via set_click_through), so the panel can receive drag
+     events. cursor:move signals it; user-select:none stops text selection mid-drag. */
+  pointer-events: auto;
+  cursor: move;
+  user-select: none;
+}
+#panel.dragging {
+  cursor: grabbing;
+}
+
+/* Titled header row: app name on the left, the window-controls (⋮) button on the right. */
+#panelHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+#panelHead .title {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: #cfcfcf;
+}
+
+/* Window-controls button (⋮) and its drop-down: Hide to tray · Recalibrate · Quit. */
+#menuBtn {
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.06);
+  color: #cfcfcf;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 6px;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+#menuBtn:hover,
+#menuBtn.open {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+.menu {
+  position: absolute;
+  top: 38px;
+  right: 12px;
+  min-width: 150px;
+  padding: 4px;
+  background: rgba(28, 28, 34, 0.98);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  z-index: 30;
+  cursor: default;
+}
+.menu.hidden {
+  display: none;
+}
+.menu-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+  background: transparent;
+  color: #e8e8e8;
+  border: none;
+  border-radius: 5px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.menu-item:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+.menu-item.danger {
+  color: var(--warn);
+}
+.menu-item.danger:hover {
+  background: rgba(255, 138, 91, 0.16);
+}
+.menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+#panel h1 {
+  font-size: 15px;
+  margin: 0 0 10px;
+  font-weight: 600;
+}
+
+/* The single primary action, shown as a button-like bar (it's a hotkey, not clickable). */
+#mode {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 700;
+  background: var(--accent);
+  color: #111;
+}
+#mode.recording {
+  background: var(--warn);
+}
+#mode.arming {
+  background: #6fb6ff;
+}
+#mode .key {
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(0, 0, 0, 0.18);
+  padding: 2px 6px;
+  border-radius: 5px;
+}
+.tag {
+  font-size: 10px;
+  background: #444;
+  padding: 1px 6px;
+  border-radius: 6px;
+  vertical-align: middle;
+  color: #bbb;
+}
+
+#panel label {
+  display: block;
+  font-size: 12px;
+  color: #bbb;
+  margin: 8px 0 2px;
+}
+#panel select {
+  width: 100%;
+  padding: 6px;
+  background: #222;
+  color: #eee;
+  border: 1px solid #444;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+#start {
+  margin-top: 12px;
+  width: 100%;
+  padding: 8px;
+  background: var(--accent);
+  color: #111;
+  border: none;
+  border-radius: 6px;
+  font-weight: 600;
+  cursor: pointer;
+}
+#start:hover {
+  filter: brightness(1.05);
+}
+
+#status,
+#progress,
+#dbinfo,
+#hint {
+  font-size: 12px;
+  margin-top: 8px;
+  line-height: 1.4;
+}
+/* Community DB summary line: violet, matching the in-tree "already recorded" highlight. */
+#dbinfo.community {
+  color: #c6a6ff;
+}
+.muted {
+  color: #8a8a8a;
+}
+.ok {
+  color: var(--good);
+}
+.warn {
+  color: var(--warn);
+}
+#hint b {
+  color: #ddd;
+}
+
+/* Druid Oracle (Unseen Path) toggle — gates the Oracle-only capture targets. id+class beats
+   the generic `#panel label` so this lays out as an inline, clickable row. */
+#oracleRow.oracle-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 0 0;
+  padding-top: 8px;
+  border-top: 1px solid #333;
+  font-size: 12px;
+  color: #bbb;
+  cursor: pointer;
+  user-select: none;
+}
+#oracleRow.oracle-row input {
+  accent-color: var(--accent);
+  cursor: pointer;
+  margin: 0;
+}
+
+/* Transient centre-screen notice (e.g. "Already captured by you."). Fades out; never clickable. */
+#toast {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  padding: 12px 20px;
+  background: rgba(18, 18, 22, 0.95);
+  border: 1px solid rgba(255, 138, 91, 0.6);
+  border-radius: 8px;
+  color: var(--warn);
+  font-size: 16px;
+  font-weight: 600;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+  z-index: 20;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.25s ease;
+}
+#toast.show {
+  opacity: 1;
+}
+
+/* Tooltip-blocked cue: a small prompt that follows the cursor while a node tooltip is blocking
+   detection (the cursor is resting on that node). Never clickable; positioned in JS. */
+#cursorCue {
+  position: fixed;
+  padding: 4px 9px;
+  background: rgba(18, 18, 22, 0.95);
+  border: 1px solid rgba(255, 138, 91, 0.7);
+  border-radius: 6px;
+  color: var(--warn);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.5);
+  z-index: 25;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+#cursorCue.show {
+  opacity: 1;
+}
+
+/* Highlight layer: full screen, never intercepts the mouse. */
+#layer {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  z-index: 5;
+}
+
+#layer .ring {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.25);
+  stroke-width: 1.5;
+  stroke-dasharray: 6 6;
+}
+#layer .node {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.35);
+  stroke-width: 2;
+}
+#layer .node.done {
+  stroke: var(--good);
+  fill: rgba(111, 224, 111, 0.15);
+}
+/* Already in the community DB (violet — distinct from your green "done"). Solid = verified
+   (>=2 confirmations, safe to skip); dashed = single confirmation (record it to verify). */
+#layer .node.community {
+  stroke: #b07cff;
+  fill: rgba(176, 124, 255, 0.12);
+}
+#layer .node.partial {
+  stroke: #b07cff;
+  stroke-dasharray: 4 4;
+}
+/* Skipped (desecrated — default transform unrecordable). Dim grey, dashed, so it reads as
+   "handled, not captured" and stays clear of the green "done" and violet community states. */
+#layer .node.skipped {
+  stroke: rgba(160, 160, 160, 0.55);
+  stroke-dasharray: 3 5;
+}
+/* Target/hover use mask-SAFE colours (orange + magenta): the overlay is composited
+   into the screen capture, so any cyan/gold highlight near the ring would be picked
+   up by the blue/green ring masks and bias the fit (a feedback loop). These hues sit
+   outside both masks. */
+#layer .node.target {
+  stroke: #ff7733;
+  stroke-width: 4;
+  fill: rgba(255, 119, 51, 0.15);
+}
+#layer .hover {
+  fill: none;
+  stroke: #ff44dd;
+  stroke-width: 3;
+}
+#layer text {
+  font-size: 14px;
+  font-weight: 600;
+  paint-order: stroke;
+  stroke: #000;
+  stroke-width: 3;
+}
+#layer .targetLabel {
+  fill: #ff7733;
+}
+#layer .hoverLabel {
+  fill: #ff44dd;
+  font-size: 13px;
+}
+/* Arming cue: marker + prompt on the jewel itself. Mask-safe orange (see the .node.target
+   note) so it can't bias a re-detect. */
+#layer .copyMarker {
+  fill: rgba(255, 119, 51, 0.25);
+  stroke: #ff7733;
+  stroke-width: 3;
+}
+#layer .copyLabel {
+  fill: #ff7733;
+  font-size: 13px;
+  font-weight: 700;
+}
+/* Glow probe (search-sweep): nodes the in-game tree search is currently highlighting with a
+   white ring. Magenta is mask-safe (see the .node.target note). */
+#layer .glow {
+  fill: rgba(255, 68, 221, 0.18);
+  stroke: #ff44dd;
+  stroke-width: 4;
+}
