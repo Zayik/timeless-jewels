@@ -14,6 +14,7 @@ import type {
   Range
 } from './types';
 import { PassiveSkillType } from './types';
+import { loadPoe2JewelData, getPoe2Jewels, getPoe2Notables } from '../poe2/jewel_data';
 
 // ---- Module-level storage (populated by initializeData) ----
 
@@ -615,6 +616,13 @@ async function _doInitialize(basePath: string): Promise<void> {
   _possibleStatsJSON = possibleStatsText;
 }
 
+// ---- Game-aware active jewel set (PoE1 by default; swapped by PoE2 init) ----
+
+let _activeTimelessJewels: Record<number, string> = TIMELESS_JEWELS;
+let _activeConquerors: Record<number, Record<string, TimelessJewelConqueror | undefined> | undefined> =
+  TIMELESS_JEWEL_CONQUERORS;
+let _activeSeedRanges: Record<number, Range> = TIMELESS_JEWEL_SEED_RANGES;
+
 // ---- Exported data object (matches index.d.ts API surface exactly) ----
 
 export const data = {
@@ -642,15 +650,95 @@ export const data = {
   get StatTranslationsJSON() {
     return _statTranslationsJSON;
   },
-  TimelessJewelConquerors: TIMELESS_JEWEL_CONQUERORS as Record<
-    number,
-    Record<string, TimelessJewelConqueror | undefined> | undefined
-  >,
-  TimelessJewelSeedRanges: TIMELESS_JEWEL_SEED_RANGES as Record<number, Range>,
-  TimelessJewels: TIMELESS_JEWELS as Record<number, string>,
+  // Jewel tables are game-aware: PoE1 by default, swapped to the PoE2 set by
+  // initializeCrystallinePoe2 (PoE1 and PoE2 are never active at the same time).
+  get TimelessJewelConquerors(): Record<number, Record<string, TimelessJewelConqueror | undefined> | undefined> {
+    return _activeConquerors;
+  },
+  get TimelessJewelSeedRanges(): Record<number, Range> {
+    return _activeSeedRanges;
+  },
+  get TimelessJewels(): Record<number, string> {
+    return _activeTimelessJewels;
+  },
   get TreeToPassive(): Record<number, PassiveSkill> {
     return treeToPassive;
   }
 };
 
 export { TIMELESS_JEWEL_SEED_RANGES, TIMELESS_JEWEL_CONQUERORS };
+
+// Per-jewel, per-conqueror keystone shown in the Market legend / tooltips. PoE1
+// resolves keystones via getAlternatePassiveSkillKeyStone; PoE2 has no PRNG, so
+// initializeCrystallinePoe2 fills this from the wiki-baked jewel data instead.
+export const conquerorKeystones: Record<number, Record<string, { name: string; effects: string[] }>> = {};
+
+// Maps a synthetic PoE2 stat id (the UI's "stat" is a result notable) to that
+// notable's wiki id, which is exactly `vocab_notables.id` in the community DB.
+// Populated by initializeCrystallinePoe2; consumed by lib/poe2/search.ts to turn a
+// selected notable into a reverse-search query against the DB.
+export const poe2NotableVocabId: Record<number, string> = {};
+
+/**
+ * Initialize the data layer for the PoE2 route: swap the jewel tables to the two
+ * PoE2 jewels (from the committed wiki data) and stub the PoE1-only pieces the
+ * shared components touch. The PoE2 calculator has no PRNG — search is wired to
+ * the (future) DB layer, and calculator.Calculate naturally returns {} because
+ * the PoE1 passive maps stay empty.
+ */
+export async function initializeCrystallinePoe2(basePath = ''): Promise<void> {
+  await loadPoe2JewelData(basePath);
+  const jewels = getPoe2Jewels();
+
+  const tj: Record<number, string> = {};
+  const conq: Record<number, Record<string, TimelessJewelConqueror>> = {};
+  const ranges: Record<number, Range> = {};
+  const possible: Record<number, Record<string, number>> = {};
+
+  // Build the searchable list per jewel from its RESULT NOTABLE pool — the unit the
+  // community DB actually records (it stores which notable a node became, with no
+  // per-stat-line granularity). PoE2 has no numeric stat ids, so synthesize ids
+  // (>= 900000, no PoE1 overlap) — one per notable — and register them in idToStat so
+  // the shared UI's translateStat() shows the notable name. poe2NotableVocabId maps
+  // each synthetic id back to the notable's wiki id (== vocab_notables.id in the DB),
+  // so lib/poe2/search.ts can resolve a selection into a reverse-search query.
+  let nextStatId = 900000;
+  for (const k of Object.keys(poe2NotableVocabId)) {
+    delete poe2NotableVocabId[Number(k)];
+  }
+
+  for (const j of jewels) {
+    tj[j.id] = j.name;
+    ranges[j.id] = { Min: j.seedMin, Max: j.seedMax, Special: false };
+    conq[j.id] = {};
+    conquerorKeystones[j.id] = {};
+    j.variants.forEach((v, i) => {
+      conq[j.id][v.name] = { Index: i + 1, Version: 0 };
+      conquerorKeystones[j.id][v.name] = { name: v.keystone, effects: v.keystoneStats };
+    });
+
+    const poss: Record<string, number> = {};
+    for (const notable of getPoe2Notables(j.id)) {
+      // Skip DESECRATED variants (wiki "*HistoricOverride*" ids, e.g. "Ancient Reserve"): these
+      // are gained via the desecration mechanic, not the seed-deterministic jewel transform the
+      // community DB records, so they must not appear as searchable stats.
+      if (/override/i.test(notable.id)) {
+        continue;
+      }
+      const id = nextStatId++;
+      // Show the actual attribute lines (what the notable grants) plus the notable
+      // name — users search by the stat, not the notable's name. translateStat() uses
+      // this Text in both the stat picker and the rendered results.
+      const attrs = notable.stats?.length ? notable.stats.join(', ') : '';
+      idToStat[id] = { Index: id, ID: notable.id, Text: attrs ? `${attrs} (${notable.name})` : notable.name };
+      poe2NotableVocabId[id] = notable.id;
+      poss[id] = 1;
+    }
+    possible[j.id] = poss;
+  }
+
+  _activeTimelessJewels = tj;
+  _activeConquerors = conq;
+  _activeSeedRanges = ranges;
+  _possibleStatsJSON = JSON.stringify(possible);
+}

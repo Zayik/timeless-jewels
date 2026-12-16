@@ -1,5 +1,17 @@
 import type { Translation, Node, SkillTreeData, Group, Sprite, TranslationFile } from './skill_tree_types';
+import type { PassiveSkill } from './calculator/types';
 import { data } from './types';
+import { treeToPassive } from './calculator/data';
+import {
+  buildPoe2Tree,
+  POE2_JEWEL_RADIUS,
+  POE2_SPRITE_DRAW_SCALE,
+  POE2_NOTABLE_DRAW_SCALE,
+  POE2_MASTERY_EFFECT_SCALE,
+  POE2_SOCKET_DRAW_SCALE,
+  type Poe2Connection,
+  type Poe2EffectNode
+} from './poe2/skill_tree_adapter';
 
 const SPRITE_SCALE = '0.3835';
 
@@ -8,12 +20,108 @@ export let skillTree: SkillTreeData;
 export const drawnGroups: Record<number, Group> = {};
 export const drawnNodes: Record<number, Node> = {};
 
+// Render-loop fast paths: the canvas redraws every animation frame, so it must not
+// call Object.keys()/Object.values() (fresh array allocation) on the maps above each
+// frame. These flat lists are rebuilt once at load time and iterated directly.
+export let drawnNodesList: Node[] = [];
+export let drawnGroupList: { id: number; group: Group }[] = [];
+
+// Unified connector list for the renderer. PoE2 supplies authoritative arc info via
+// `connections`; PoE1 derives it from node.out + group/orbit geometry. Either way it
+// is computed ONCE (the per-frame PoE1 path used to rebuild a dedup map and thousands
+// of "min:max" strings on every frame). Populated by rebuildDrawLists, defined below
+// `connections`.
+export let connectionList: { from: number; to: number; cx?: number; cy?: number }[] = [];
+
 export const inverseSprites: Record<string, Sprite> = {};
 export const inverseSpritesActive: Record<string, Sprite> = {};
 
 export const inverseTranslations: Record<string, Translation> = {};
 
 export const passiveToTree: Record<number, number> = {};
+
+// `let` (not const) so the PoE2 loader can widen the radius for PoE2's jewels.
+export let baseJewelRadius = 1800;
+
+// Display scale applied to sprite source rects in SkillTree.svelte's drawSprite.
+// PoE1 default is 2.6; the PoE2 loader retunes it for PoE2 atlas/spacing.
+export let spriteDrawScale = 2.6;
+
+// Per-node-type multipliers on top of spriteDrawScale (1 = no change). PoE1 leaves
+// them at 1; the PoE2 loader nudges notables smaller and the mastery backdrop bigger.
+export let notableDrawScale = 1;
+export let masteryEffectScale = 1;
+
+// Multiplier for the jewel-socket frame sprite (PoE2 only; PoE1 keeps the generic frame
+// at 1). Sizes the 152px empty-socket PNGs to ~poeplanner scale.
+export let socketDrawScale = 1;
+
+// PoE2 skill icons are opaque square images (the art has a square background), so
+// they must be clipped to a circle to read as round nodes (PoE1 icons are
+// transparent glyphs and don't need this). The PoE2 loader turns this on.
+export let clipNodeIcons = false;
+
+// PoE2 connector list (from the export's edge data). When non-empty the renderer
+// drives connections from this (authoritative arc/line info) instead of PoE1's
+// node.out + group/orbit geometry. Empty for PoE1.
+export let connections: Poe2Connection[] = [];
+
+// When true, the node tooltip appends raw node data (id, group, orbit, …) for
+// debugging the PoE2 tree. Off for PoE1.
+export const debugNodeInfo = false;
+
+// PoE2 effect-backdrop nodes (decorative): masteries + themed notables/smalls, each
+// with activeEffectImage = a pattern drawn behind it. Lit when one of its governing
+// notables is in the jewel radius and enabled, dim when all are disabled or out of
+// radius (see Poe2EffectNode). Empty for PoE1.
+export let effectNodes: Poe2EffectNode[] = [];
+
+// Rebuild the render-loop fast-path lists from the current draw maps. Called once after
+// each tree load (PoE1 and PoE2).
+function rebuildDrawLists(): void {
+  drawnNodesList = Object.values(drawnNodes);
+  drawnGroupList = Object.keys(drawnGroups).map((id) => ({ id: parseInt(id), group: drawnGroups[parseInt(id)] }));
+  rebuildConnectionList();
+}
+
+function rebuildConnectionList(): void {
+  // PoE2: arc/line shape is authoritative from the export — use it as-is.
+  if (connections.length > 0) {
+    connectionList = connections.map((c) => ({ from: c.from, to: c.to, cx: c.cx, cy: c.cy }));
+    return;
+  }
+
+  // PoE1: same group + same orbit → arc around the group centre, else straight line.
+  const seen = new Set<string>();
+  const list: { from: number; to: number; cx?: number; cy?: number }[] = [];
+  Object.keys(drawnNodes).forEach((nodeIdStr) => {
+    const nodeId = parseInt(nodeIdStr);
+    const node = drawnNodes[nodeId];
+    node.out?.forEach((o) => {
+      const targetId = parseInt(o);
+      const targetNode = drawnNodes[targetId];
+      if (!targetNode || targetNode.isMastery) {
+        return;
+      }
+      const min = Math.min(targetId, nodeId);
+      const max = Math.max(targetId, nodeId);
+      const joined = min + ':' + max;
+      if (seen.has(joined)) {
+        return;
+      }
+      seen.add(joined);
+
+      const sameArc =
+        node.group !== undefined &&
+        node.group === targetNode.group &&
+        node.orbit !== undefined &&
+        node.orbit === targetNode.orbit;
+      const group = sameArc ? drawnGroups[node.group as number] : undefined;
+      list.push({ from: nodeId, to: targetId, cx: group?.x, cy: group?.y });
+    });
+  });
+  connectionList = list;
+}
 
 function indexSprites(sprite: Sprite, map: Record<string, Sprite>): void {
   Object.keys(sprite.coords).forEach((c) => (map[c] = sprite));
@@ -94,6 +202,66 @@ export const loadSkillTree = () => {
   Object.keys(data.TreeToPassive).forEach((k) => {
     passiveToTree[data.TreeToPassive[parseInt(k)].Index] = parseInt(k);
   });
+
+  rebuildDrawLists();
+};
+
+const replaceRecord = <T>(target: Record<string | number, T>, source: Record<string | number, T>): void => {
+  for (const k of Object.keys(target)) {
+    delete target[k];
+  }
+  Object.assign(target, source);
+};
+
+/**
+ * PoE2 equivalent of loadSkillTree(): builds the singletons the canvas renderer
+ * reads (skillTree, drawnNodes/Groups, inverseSprites) from the adapted PoE2
+ * export. No translations/passive maps — PoE2 nodes carry their own stat strings
+ * and search is not wired yet.
+ */
+export const loadSkillTreePoe2 = async (basePath = ''): Promise<void> => {
+  const bundle = await buildPoe2Tree(basePath);
+  skillTree = bundle.skillTree;
+  replaceRecord(drawnNodes, bundle.drawnNodes);
+  replaceRecord(drawnGroups, bundle.drawnGroups);
+  replaceRecord(inverseSprites, bundle.inverseSprites);
+  replaceRecord(inverseSpritesActive, bundle.inverseSpritesActive);
+  baseJewelRadius = POE2_JEWEL_RADIUS;
+  spriteDrawScale = POE2_SPRITE_DRAW_SCALE;
+  notableDrawScale = POE2_NOTABLE_DRAW_SCALE;
+  masteryEffectScale = POE2_MASTERY_EFFECT_SCALE;
+  socketDrawScale = POE2_SOCKET_DRAW_SCALE;
+  clipNodeIcons = true;
+  connections = bundle.connections;
+  effectNodes = bundle.effectNodes;
+
+  // The shared page/components look passives up via data.TreeToPassive[node.skill]
+  // and use the .Index when building search queries. PoE2 has no go-pob-data, so
+  // provide identity-style PassiveSkill stubs keyed by the node's graph id.
+  replaceRecord(
+    treeToPassive,
+    Object.fromEntries(
+      Object.values(bundle.skillTree.nodes)
+        .filter((n): n is Node & { skill: number } => typeof n.skill === 'number')
+        .map((n) => [
+          n.skill,
+          {
+            Index: n.skill,
+            ID: n.id ?? String(n.skill),
+            StatIndices: [],
+            PassiveSkillGraphID: n.skill,
+            Name: n.name ?? '',
+            IsKeystone: !!n.isKeystone,
+            IsNotable: !!n.isNotable,
+            IsJewelSocket: !!n.isJewelSocket
+          } as PassiveSkill
+        ])
+    )
+  );
+
+  rebuildDrawLists();
+
+  console.log('Loaded PoE2 skill tree', skillTree);
 };
 
 const indexHandlers: Record<string, number> = {
@@ -184,23 +352,56 @@ export const orbitAngleAt = (orbit: number, index: number): number => {
   }
 };
 
-export const calculateNodePos = (node: Node, offsetX: number, offsetY: number, scaling: number): Point => {
+// A node's position in "pre-divide tree space" (absolute coords with the min_x/min_y
+// shift baked in, but BEFORE the pan offset and zoom divide) is constant — only the
+// pan/zoom change between frames. Computing it involves trig for PoE1 orbit nodes, so
+// memoise it per node and let the per-frame call do just the cheap affine transform.
+// The map is keyed by node identity; a tree reload swaps in fresh node objects, so the
+// old entries become unreachable and are GC'd (no manual invalidation needed).
+const nodeBaseCache = new WeakMap<Node, Point>();
+
+const computeNodeBase = (node: Node): Point => {
+  const ax = Math.abs(skillTree.min_x);
+  const ay = Math.abs(skillTree.min_y);
+
+  // PoE2 nodes carry absolute coordinates — use them directly and skip the
+  // group/orbit math. PoE1 nodes have no x/y, so this branch never triggers there.
+  if (node.x !== undefined && node.y !== undefined) {
+    return { x: ax + node.x, y: ay + node.y };
+  }
+
   if (node.group === undefined || node.orbit === undefined || node.orbitIndex === undefined) {
-    return { x: 0, y: 0 };
+    // Malformed node — sentinel so calculateNodePos can keep the legacy {0,0} result.
+    return { x: NaN, y: NaN };
   }
 
   const targetGroup = skillTree.groups[node.group];
   const targetAngle = orbitAngleAt(node.orbit, node.orbitIndex);
 
-  const targetGroupPos = toCanvasCoords(targetGroup.x, targetGroup.y, offsetX, offsetY, scaling);
-  const targetNodePos = toCanvasCoords(
-    targetGroup.x,
-    targetGroup.y - skillTree.constants.orbitRadii[node.orbit],
-    offsetX,
-    offsetY,
-    scaling
-  );
-  return rotateAroundPoint(targetGroupPos, targetNodePos, targetAngle);
+  // Rotation is performed in pre-divide tree space; because toCanvasCoords is a uniform
+  // scale + translate, rotating here and converting afterwards is identical to rotating
+  // the already-converted canvas points (offset/zoom cancel out of the deltas).
+  const center: Point = { x: ax + targetGroup.x, y: ay + targetGroup.y };
+  const target: Point = {
+    x: ax + targetGroup.x,
+    y: ay + targetGroup.y - skillTree.constants.orbitRadii[node.orbit]
+  };
+  return rotateAroundPoint(center, target, targetAngle);
+};
+
+export const calculateNodePos = (node: Node, offsetX: number, offsetY: number, scaling: number): Point => {
+  let base = nodeBaseCache.get(node);
+  if (base === undefined) {
+    base = computeNodeBase(node);
+    nodeBaseCache.set(node, base);
+  }
+  if (Number.isNaN(base.x)) {
+    return { x: 0, y: 0 };
+  }
+  return {
+    x: (base.x + offsetX) / scaling,
+    y: (base.y + offsetY) / scaling
+  };
 };
 
 export const distance = (p1: Point, p2: Point): number =>
@@ -264,8 +465,6 @@ export const formatStats = (translation: Translation, stat: number): string | un
     .replace(/\{0(?::(.*?)d(.*?))\}/, '$1' + finalStat.toString() + '$2')
     .replace(`{0}`, parseFloat(finalStat.toFixed(2)).toString());
 };
-
-export const baseJewelRadius = 1800;
 
 export const getAffectedNodes = (socket: Node): Node[] => {
   const result: Node[] = [];
@@ -344,7 +543,10 @@ export interface MassSearchResults {
 export const translateStat = (id: number, roll?: number | undefined): string => {
   const stat = getStat(id);
   const translation = inverseTranslations[stat.ID];
-  if (roll) {
+  // Only format against a real translation. PoE2 synthetic notable stats have no
+  // entry in inverseTranslations, so `translation` is undefined — falling through to
+  // stat.Text (the "<attributes> (<notable>)" label) instead of crashing formatStats.
+  if (roll && translation) {
     return formatStats(translation, roll) || stat.ID;
   }
 
