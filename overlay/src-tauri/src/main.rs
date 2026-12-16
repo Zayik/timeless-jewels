@@ -1926,12 +1926,18 @@ async fn submit_observations(worker_url: String, body: String) -> Result<String,
 /// Fetch the community consensus for a (jewel, seed) from the Worker so the overlay can show
 /// which nodes are already recorded/verified and skip them. A GET from native code (no CORS),
 /// same reason as submit_observations. Returns the Worker's JSON body.
+/// The `t` param busts the Worker's 60s edge cache (cache key = full URL) so a re-bind right
+/// after recording sees the rows this client just pushed, not a stale cached payload.
 #[tauri::command]
 async fn fetch_consensus(worker_url: String, jewel: String, seed: u32) -> Result<String, String> {
     let seed_s = seed.to_string();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().to_string())
+        .unwrap_or_default();
     let resp = reqwest::Client::new()
         .get(format!("{}/api/poe2/consensus", worker_url.trim_end_matches('/')))
-        .query(&[("jewel", jewel.as_str()), ("seed", seed_s.as_str())])
+        .query(&[("jewel", jewel.as_str()), ("seed", seed_s.as_str()), ("t", ts.as_str())])
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -2122,6 +2128,10 @@ fn main() {
     let sweep_key = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyA);
     // Ctrl+Shift+D: skip the hovered node — a desecrated transform whose default can't be read.
     let skip_key = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyD);
+    // Ctrl+Shift+C: force-refresh the jewel — read whatever jewel is on the clipboard NOW and re-bind
+    // it, a deterministic alternative to the arming handshake's Ctrl+C clipboard-poll detection (which
+    // can false-positive on a stale/duplicate copy). The frontend does the read + re-bind.
+    let refresh_key = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyC);
 
     tauri::Builder::default()
         // Single-instance must be registered first: a second launch hands its args to this
@@ -2155,6 +2165,8 @@ fn main() {
                         let _ = app.emit("auto-sweep", ());
                     } else if sc == &skip_key {
                         let _ = app.emit("skip-node", ());
+                    } else if sc == &refresh_key {
+                        let _ = app.emit("refresh-jewel", ());
                     }
                 })
                 .build(),
@@ -2246,6 +2258,7 @@ fn main() {
             gs.register(glow_key)?;
             gs.register(sweep_key)?;
             gs.register(skip_key)?;
+            gs.register(refresh_key)?;
             if let Some(win) = app.get_webview_window("main") {
                 // Click-through by default: the overlay never intercepts input, so it can't
                 // lock the screen or steal focus from the game. The frontend flips this off

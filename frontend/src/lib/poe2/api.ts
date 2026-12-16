@@ -32,9 +32,16 @@ export async function getReference(jewelId: string): Promise<Poe2Reference> {
   return getJson<Poe2Reference>(`/api/poe2/reference?jewel=${encodeURIComponent(jewelId)}`);
 }
 
-/** Recorded consensus transforms for a (jewel, seed). Empty when nothing is recorded yet. */
+/**
+ * Recorded consensus transforms for a (jewel, seed). Empty when nothing is recorded yet.
+ * The `t` param busts the Worker's 60s edge cache (cache key = full URL) and the browser
+ * cache, so a capture pushed by the overlay moments ago shows up immediately — contributors
+ * flip from the overlay to this site to verify what they just recorded.
+ */
 export async function getConsensus(jewelId: string, seed: number): Promise<ConsensusResult> {
-  return getJson<ConsensusResult>(`/api/poe2/consensus?jewel=${encodeURIComponent(jewelId)}&seed=${seed}`);
+  return getJson<ConsensusResult>(
+    `/api/poe2/consensus?jewel=${encodeURIComponent(jewelId)}&seed=${seed}&t=${Date.now()}`
+  );
 }
 
 /**

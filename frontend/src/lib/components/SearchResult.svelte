@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { SearchWithSeed } from '../skill_tree';
-  import { skillTree, translateStat } from '../skill_tree';
+  import { translateStat } from '../skill_tree';
   import { openTrade } from '../trade';
 
   type Props = {
@@ -15,6 +15,45 @@
   };
 
   const { highlight, set, jewel, conqueror, platform, league, isLegacyTradersMode = false }: Props = $props();
+
+  const VISIBLE_CHIPS = 4;
+
+  type Chip = { id: string; label: string; count: number };
+
+  // One chip per distinct matched stat, counting how many notables in this result rolled
+  // it (e.g. "3x <stat/notable text>"). Built straight from `set.skills` so it works for
+  // every result source (live search, mass search, single-seed lookup) without depending
+  // on a separately-threaded search config.
+  const chips = $derived.by((): Chip[] => {
+    const tally = new Map<string, { count: number; rolls: number[] }>();
+    for (const skill of set.skills) {
+      for (const statIdStr of Object.keys(skill.stats)) {
+        const entry = tally.get(statIdStr) ?? { count: 0, rolls: [] };
+        entry.count += 1;
+        entry.rolls.push(skill.stats[statIdStr]);
+        tally.set(statIdStr, entry);
+      }
+    }
+    return [...tally.entries()]
+      .map(([statIdStr, { count, rolls }]) => ({
+        id: statIdStr,
+        count,
+        label: translateStat(parseInt(statIdStr), Math.max(...rolls))
+      }))
+      .sort((a, b) => b.count - a.count);
+  });
+
+  const visibleChips = $derived(chips.slice(0, VISIBLE_CHIPS));
+  const hiddenChips = $derived(chips.slice(VISIBLE_CHIPS));
+
+  let expanded = $state(false);
+
+  // Chip-row interactions (expand toggle) must not bubble to the card's own
+  // click/keydown handlers, which highlight the whole result on the tree.
+  const toggleExpanded = (e: Event) => {
+    e.stopPropagation();
+    expanded = !expanded;
+  };
 </script>
 
 <div
@@ -55,16 +94,23 @@
       onclick={() => openTrade(jewel, set.conqueror || conqueror, [set], platform, league, isLegacyTradersMode)}
       >Trade</button>
   </div>
-  {#each set.skills as skill}
-    <div class="mt-2">
-      <span>
-        {skillTree.nodes[skill.passive].name} ({skill.passive})
-      </span>
-      <ul class="list-disc pl-6 font-bold">
-        {#each Object.keys(skill.stats) as stat}
-          <li>{translateStat(stat, skill.stats[stat])}</li>
-        {/each}
-      </ul>
-    </div>
-  {/each}
+  <div class="mt-2 flex flex-wrap gap-2 items-center">
+    {#each visibleChips as chip (chip.id)}
+      <span class="rounded-full bg-neutral-500/30 px-3 py-1 text-sm font-bold">{chip.count}x {chip.label}</span>
+    {/each}
+    {#if expanded}
+      {#each hiddenChips as chip (chip.id)}
+        <span class="rounded-full bg-neutral-500/30 px-3 py-1 text-sm font-bold">{chip.count}x {chip.label}</span>
+      {/each}
+    {/if}
+    {#if hiddenChips.length > 0}
+      <button
+        type="button"
+        class="rounded-full bg-neutral-500/10 px-3 py-1 text-sm text-neutral-300 hover:bg-neutral-500/20"
+        onclick={toggleExpanded}
+        onkeydown={toggleExpanded}>
+        {expanded ? '^ Hide' : `v +${hiddenChips.length} more`}
+      </button>
+    {/if}
+  </div>
 </div>
