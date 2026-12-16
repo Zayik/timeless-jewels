@@ -1481,12 +1481,15 @@ async function forceRefreshJewel(): Promise<void> {
       ? ` — ⚠ outside ${range[0]}–${range[1]}, check the seed`
       : '';
   if (active) {
-    // Mid-recording: rebind in place, then FORCE RESTART — clear my captures for this socket so
-    // every node is a target again. Records made under the old seed re-key to the new one first
-    // (relevant when the re-read corrected the seed; they're then cleared for this socket anyway).
+    // Mid-recording: FORCE RESTART — clear my captures for this socket so every node is a target
+    // again. Clear under the old seed BEFORE re-keying: migrateSeedRecords marks what it moves as
+    // unsynced and flushes, so re-keying first would resubmit the very captures being redone.
+    // Other sockets' records still move to the corrected seed. Then clear under the new seed too,
+    // in case this socket already had captures recorded under it.
+    let cleared = clearMyCapturesHere();
     if (jewelInfo) migrateSeedRecords(jewelInfo.seed, info.seed);
     bindJewel(info);
-    const cleared = clearMyCapturesHere();
+    cleared += clearMyCapturesHere();
     if (lockedPose) renderLocked();
     setText(
       statusEl,

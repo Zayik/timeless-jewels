@@ -107,8 +107,7 @@
       <button
         type="button"
         class="rounded-full bg-neutral-500/10 px-3 py-1 text-sm text-neutral-300 hover:bg-neutral-500/20"
-        onclick={toggleExpanded}
-        onkeydown={toggleExpanded}>
+        onclick={toggleExpanded}>
         {expanded ? '^ Hide' : `v +${hiddenChips.length} more`}
       </button>
     {/if}
